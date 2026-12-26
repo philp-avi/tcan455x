@@ -3,7 +3,7 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.0] - 2026-12-26
 
 The first version, for the TCAN455x. Tested with the TCAN4550 only.
 
@@ -13,3 +13,5 @@ The first version, for the TCAN455x. Tested with the TCAN4550 only.
 - `blocking`, the same without async.
 - The traits of `embedded-can`.
 - Logging with `log` or `defmt`.
+
+[0.1.0]: https://github.com/philp-avi/tcan455x/releases/tag/v0.1.0

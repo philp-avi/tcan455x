@@ -29,6 +29,13 @@ ID of each. If you use one, please report how it went.
   fails with `Error::Verify(0x0800)`, try `WakePin::Disabled` in `Config::pins`. If it does with `0x0830`, try
   `DeviceInterrupts::LOCAL_WAKE` in `Config::device_interrupts`.
 
+These have only been tested with the simulated device so far, not with a real one:
+
+- CAN FD frames to and from another node. The real device has received its own, in loopback.
+- Bit rate switching through the transceiver. The bit rates in the performance table are those of the internal loopback.
+- Recovery from bus-off, and waking up from traffic on the bus.
+- The watchdog action that pulses INH.
+
 Where the documentation says TCAN4550, it is about that device: its documents, or what was measured on it.
 
 ## Documents
