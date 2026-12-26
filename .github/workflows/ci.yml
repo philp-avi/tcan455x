@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt --target thumbv7em-none-eabihf
+          rustup toolchain install 1.88 --profile minimal
+      - name: Format
+        run: cargo +stable fmt --check
+      - name: Lint every combination of features
+        run: |
+          for features in "" log defmt log,defmt; do
+            cargo +stable clippy --features "$features" -- -D warnings
+          done
+          cargo +stable clippy --all-targets -- -D warnings
+      - name: Test
+        run: |
+          cargo +stable test
+          cargo +stable test --features log
+      - name: Documentation
+        run: RUSTDOCFLAGS="-D warnings" cargo +stable doc --no-deps --all-features
+      - name: Build without the standard library
+        run: cargo +stable build --target thumbv7em-none-eabihf --all-features
+      - name: Minimum supported Rust version
+        run: cargo +1.88 check --all-features
+      - name: Package
+        run: cargo +stable package

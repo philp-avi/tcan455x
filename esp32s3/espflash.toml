@@ -1,0 +1,5 @@
+# espflash's default is 40 MHz, which slows down code that is not in the cache.
+# The spelling matters: espflash ignores values that it does not know.
+[flash]
+mode = "dio"
+frequency = "80MHz"

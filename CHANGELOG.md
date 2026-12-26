@@ -1,0 +1,15 @@
+# Changelog
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+The first version, for the TCAN455x. Tested with the TCAN4550 only.
+
+- `Tcan455x`, the register-level driver, with bulk transfers.
+- `Controller`, which configures the device, keeps it on the bus and recovers from faults.
+- `split`, for sending and receiving in different tasks.
+- `blocking`, the same without async.
+- The traits of `embedded-can`.
+- Logging with `log` or `defmt`.

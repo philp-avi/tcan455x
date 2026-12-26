@@ -1,0 +1,36 @@
+[package]
+categories   = ["asynchronous", "embedded", "hardware-support", "no-std::no-alloc"]
+description  = "Async and blocking driver for the TI TCAN455x (TCAN4550, TCAN4551) SPI to CAN FD controllers"
+edition      = "2024"
+keywords     = ["can-fd", "embedded-can", "embedded-hal-driver", "tcan4550", "tcan455x"]
+license      = "MIT"
+name         = "tcan455x"
+readme       = "README.md"
+repository   = "https://github.com/philp-avi/tcan455x"
+rust-version = "1.88"
+version      = "0.1.0"
+autoexamples = false
+exclude      = ["/.gitattributes", "/.github", "/esp32s3"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+## Log with the `defmt` crate, and implement its `Format` trait.
+defmt = ["dep:defmt"]
+## Log with the `log` crate.
+log = ["dep:log"]
+
+[dependencies]
+defmt              = { version = "1.0.1", optional = true }
+embassy-sync       = "0.9.0"
+embedded-can       = "0.4.1"
+embedded-hal       = "1.0.0"
+embedded-hal-async = "1.0.0"
+log                = { version = "0.4.27", optional = true }
+nb                 = "1.1.0"
+
+[dev-dependencies]
+critical-section = { version = "1.2.0", features = ["std"] }
+log              = "0.4.27"
