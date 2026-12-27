@@ -18,6 +18,8 @@ tested with the TCAN4550. The other variants should work, but [are not tested](#
 | TCAN4551-Q1 | No | No watchdog and no VIO undervoltage flag. GPIO1 is only an output |
 | TCAN4552-Q1, TCAN4553-Q1 | No | No WAKE pin |
 
+Also written as TCAN 4550, TCAN 4551, TCAN 4552 and TCAN 4553, or TCAN-4550, TCAN-4551, TCAN-4552 and TCAN-4553.
+
 The other variants should work, as they have the same CAN controller and SPI protocol, and the driver accepts the device
 ID of each. If you use one, please report how it went.
 
