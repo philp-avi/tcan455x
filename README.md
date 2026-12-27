@@ -1,7 +1,7 @@
 # tcan455x
 
 A `no_std` driver for the Texas Instruments TCAN455x, SPI to CAN FD controllers with an integrated transceiver. It is
-tested with the TCAN4550. The other variants should work, but [are not tested](#supported-devices).
+tested with the TCAN4550. The TCAN4551 should work, but [is not tested](#supported-devices).
 
 - Async, using the [`embedded-hal-async`](https://docs.rs/embedded-hal-async/1.0.0) 1.0 traits, so it works with any
   executor and microcontroller. It does not allocate. The `blocking` module is for `embedded-hal`.
@@ -16,20 +16,13 @@ tested with the TCAN4550. The other variants should work, but [are not tested](#
 |---|---|---|
 | TCAN4550, TCAN4550-Q1 | TCAN4550, revision 2.1 | |
 | TCAN4551-Q1 | No | No watchdog and no VIO undervoltage flag. GPIO1 is only an output |
-| TCAN4552-Q1, TCAN4553-Q1 | No | No WAKE pin |
 
-Also written as TCAN 4550, TCAN 4551, TCAN 4552 and TCAN 4553, or TCAN-4550, TCAN-4551, TCAN-4552 and TCAN-4553.
+Also written as TCAN 4550 and TCAN 4551, or TCAN-4550 and TCAN-4551.
 
-The other variants should work, as they have the same CAN controller and SPI protocol, and the driver accepts the device
-ID of each. If you use one, please report how it went.
-
-- **TCAN4551-Q1:** the registers in its [datasheet, SLLSEZ4A](https://www.ti.com/lit/ds/symlink/tcan4551-q1.pdf) fit the
-  default configuration. Leave `Config::watchdog` at `None` and do not use `Gpio1::WatchdogInput`, or configuring fails
-  with `Error::Verify`.
-- **TCAN4552-Q1 and TCAN4553-Q1:** no datasheet was available, so their registers are not checked. The difference above
-  comes from the Linux driver. The driver reads its settings back, which could fail for the missing pin. If configuring
-  fails with `Error::Verify(0x0800)`, try `WakePin::Disabled` in `Config::pins`. If it does with `0x0830`, try
-  `DeviceInterrupts::LOCAL_WAKE` in `Config::device_interrupts`.
+The TCAN4551-Q1 should work, as it has the same CAN controller and SPI protocol. The registers in its
+[datasheet, SLLSEZ4A](https://www.ti.com/lit/ds/symlink/tcan4551-q1.pdf) fit the default configuration. Leave
+`Config::watchdog` at `None` and do not use `Gpio1::WatchdogInput`, or configuring fails with `Error::Verify`. If you use
+one, please report how it went.
 
 These have only been tested with the simulated device so far, not with a real one:
 
