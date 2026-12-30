@@ -184,6 +184,7 @@ pub struct Tcan455x<SPI, RST, D, const N: usize = DEFAULT_BUFFER_BYTES> {
     /// Flags that were read and possibly cleared, but not returned yet.
     can_flags: u32,
     device_flags: u32,
+    spi_errors: SpiErrors,
 }
 
 impl<SPI, RST, D> Tcan455x<SPI, RST, D> {
@@ -206,6 +207,7 @@ impl<SPI, RST, D> Tcan455x<SPI, RST, D> {
             unreleased: [None; 3],
             can_flags: 0,
             device_flags: 0,
+            spi_errors: SpiErrors::NONE,
         }
     }
 }
@@ -232,6 +234,7 @@ impl<SPI, RST, D, const N: usize> Tcan455x<SPI, RST, D, N> {
             unreleased: self.unreleased,
             can_flags: self.can_flags,
             device_flags: self.device_flags,
+            spi_errors: self.spi_errors,
         }
     }
 }
@@ -253,6 +256,7 @@ where
         self.unreleased = [None; 3];
         self.can_flags = 0;
         self.device_flags = 0;
+        self.spi_errors = SpiErrors::NONE;
         self.hardware_reset().await;
 
         // An unpowered device does not return its ID. Stop here rather than write a configuration it cannot hold.
@@ -607,14 +611,13 @@ where
         // SPI_ERROR is read-only and set while any SPI status flag is (DS 8.6.3.1). Left set, it would hold nINT
         // low.
         let flags = DeviceInterrupts::from_bits(self.device_flags);
-        let errors = if flags.intersects(DeviceInterrupts::SPI_ERROR) {
+        if flags.intersects(DeviceInterrupts::SPI_ERROR) {
             let errors = SpiErrors::from_bits(self.read(regs::SPI_STATUS).await?);
+            self.spi_errors = self.spi_errors | errors.intersection(SpiErrors::ALL);
             self.write(regs::SPI_STATUS, 0xFFFF_FFFF).await?;
-            errors.intersection(SpiErrors::ALL)
-        } else {
-            SpiErrors::NONE
-        };
+        }
         self.device_flags = 0;
+        let errors = core::mem::replace(&mut self.spi_errors, SpiErrors::NONE);
         Ok((flags, errors))
     }
 
@@ -1359,7 +1362,7 @@ mod tests {
         },
         filter::{Action, ExtendedFilter, StandardFilter},
         frame::Id,
-        sim::{BusFrame, CONFIG, Sim, SimDelay, SimReset, SimSpi, poll_times},
+        sim::{BusFrame, CONFIG, Sim, SimDelay, SimError, SimReset, SimSpi, poll_times},
         status::HighPriorityStorage,
     };
 
@@ -2356,5 +2359,385 @@ mod tests {
         );
         let (flags, errors) = tcan.take_device_interrupts().unwrap();
         assert!(flags.is_empty() && errors.is_empty());
+    }
+
+    /// Let each transaction in turn fail, both with and without the device having executed it. `attempt` gets the
+    /// simulated device and the arguments for [`Sim::fail_after`], and returns whether the failure happened.
+    fn for_each_failure(at_least: usize, mut attempt: impl FnMut(usize, bool) -> bool) {
+        for executed in [false, true] {
+            let count = (0..).take_while(|&n| attempt(n, executed)).count();
+            assert!(count >= at_least, "only {count} transactions");
+        }
+    }
+
+    #[test]
+    fn configuring_can_be_repeated_after_an_spi_failure() {
+        for_each_failure(60, |n, executed| {
+            let sim = Sim::new();
+            let mut tcan = sim.driver_with(FULL);
+            sim.fail_after(n, executed);
+            let result = tcan.configure();
+            if !sim.has_failed() {
+                assert_eq!(result, Ok(()));
+                return false;
+            }
+            assert_eq!(result, Err(Error::Spi(SimError)), "transaction {n}");
+
+            tcan.configure().unwrap();
+            assert!(tcan.is_configured().unwrap());
+            assert_eq!(sim.corrupted_words(), 0);
+            tcan.set_mode(Mode::Normal).unwrap();
+            tcan.queue(&classic(STANDARD, &[1])).unwrap();
+            assert_eq!(sim.sent().len(), 1);
+            true
+        });
+    }
+
+    #[test]
+    fn every_method_returns_spi_failures() {
+        type Method = fn(&mut Driver) -> Result<(), Error<SimError>>;
+        let methods: &[(&str, Method)] = &[
+            ("is_configured", |t| t.is_configured().map(drop)),
+            ("mode", |t| t.mode().map(drop)),
+            ("set_mode", |t| t.set_mode(Mode::Standby)),
+            ("sleep", |t| t.sleep()),
+            ("is_responding", |t| t.is_responding().map(drop)),
+            ("feed_watchdog", |t| t.feed_watchdog()),
+            ("set_pin_test", |t| t.set_pin_test(None)),
+            ("software_reset", |t| t.software_reset()),
+            ("revision", |t| t.revision().map(drop)),
+            ("scratch_pad", |t| t.scratch_pad().map(drop)),
+            ("set_scratch_pad", |t| t.set_scratch_pad(1)),
+            ("force_ecc_error", |t| t.force_ecc_error(None)),
+            ("ecc_error_detected", |t| t.ecc_error_detected().map(drop)),
+            ("read_register", |t| t.read_register(regs::IE).map(drop)),
+            ("write_register", |t| t.write_register(regs::IE, 0)),
+            ("take_interrupts", |t| t.take_interrupts().map(drop)),
+            ("take_device_interrupts", |t| {
+                t.take_device_interrupts().map(drop)
+            }),
+            ("protocol_status", |t| t.protocol_status().map(drop)),
+            ("error_counters", |t| t.error_counters().map(drop)),
+            ("high_priority_status", |t| {
+                t.high_priority_status().map(drop)
+            }),
+            ("debug_messages", |t| t.debug_messages().map(drop)),
+            ("is_bus_recessive", |t| t.is_bus_recessive().map(drop)),
+            ("timestamp", |t| t.timestamp().map(drop)),
+            ("reset_timestamp", |t| t.reset_timestamp()),
+            ("timeout_counter", |t| t.timeout_counter().map(drop)),
+            ("restart_timeout", |t| t.restart_timeout()),
+            ("receive", |t| t.receive(RxSource::Fifo1).map(drop)),
+            ("receive from a buffer", |t| {
+                t.receive(RxSource::Buffer(33)).map(drop)
+            }),
+            ("new_rx_buffers", |t| t.new_rx_buffers().map(drop)),
+            ("rx_fifo_status", |t| {
+                t.rx_fifo_status(RxSource::Fifo0).map(drop)
+            }),
+            ("take_tx_event", |t| t.take_tx_event().map(drop)),
+            ("transmit", |t| t.transmit(0, &classic(STANDARD, &[]))),
+            ("queue", |t| t.queue(&classic(STANDARD, &[])).map(drop)),
+            ("queue_all", |t| {
+                t.queue_all(&[classic(STANDARD, &[])]).map(drop)
+            }),
+            ("tx_status", |t| t.tx_status(2).map(drop)),
+            ("cancel", |t| t.cancel(1)),
+            ("cancel_transmissions", |t| {
+                t.cancel_transmissions().map(drop)
+            }),
+            ("leave_restricted_operation", |t| {
+                t.leave_restricted_operation().map(drop)
+            }),
+        ];
+        for (name, method) in methods {
+            for_each_failure(1, |n, executed| {
+                let (sim, mut tcan) = on_bus(Config {
+                    timestamps: Timestamps::BitTimes,
+                    timeout: Some(Timeout {
+                        source: TimeoutSource::Continuous,
+                        period: 1000,
+                    }),
+                    ..FULL
+                });
+                // Something to do for each of them
+                tcan.queue(&classic(STANDARD, &[]).with_event(1)).unwrap();
+                sim.receive(0x100, &[1]);
+                sim.receive(0x400, &[1]);
+                sim.spi_error();
+                sim.set_bus_busy(true);
+                tcan.queue(&classic(STANDARD, &[])).unwrap();
+                if *name == "leave_restricted_operation" {
+                    sim.ram_access_failure();
+                }
+
+                sim.fail_after(n, executed);
+                let result = method(&mut tcan);
+                let has_failed = sim.has_failed();
+                let expected = if has_failed {
+                    Err(Error::Spi(SimError))
+                } else {
+                    Ok(())
+                };
+                assert_eq!(result, expected, "{name}, transaction {n}");
+                has_failed
+            });
+        }
+    }
+
+    #[test]
+    fn spi_failure_while_receiving_neither_loses_nor_repeats_frames() {
+        for skip in 0..4 {
+            for_each_failure(3, |n, executed| {
+                let (sim, mut tcan) = on_bus(FD_CONFIG);
+                let mut received = vec![];
+                let mut store = |frame: &RxFrame| received.push(frame.data()[0]);
+                let send = |i: u8| sim.receive_frame(&BusFrame::fd(STANDARD, &[i; 64]));
+                for i in 0..skip {
+                    send(i);
+                    tcan.receive_all(RxSource::Fifo0, &mut store).unwrap();
+                }
+                (skip..skip + 4).for_each(send);
+
+                sim.fail_after(n, executed);
+                let result = tcan.receive_all(RxSource::Fifo0, &mut store);
+                let has_failed = sim.has_failed();
+                assert_eq!(result.is_err(), has_failed);
+                let free = 4 - (sim.reg(regs::RXF0S) & 0x7F) as u8;
+                (skip + 4..skip + 4 + free).for_each(send);
+                tcan.receive_all(RxSource::Fifo0, &mut store).unwrap();
+                tcan.receive_all(RxSource::Fifo0, &mut store).unwrap();
+                let expected = Vec::from_iter(0..skip + 4 + free);
+                assert_eq!(received, expected, "transaction {n}");
+                has_failed
+            });
+        }
+    }
+
+    #[test]
+    fn spi_failure_loses_no_events_or_flags() {
+        for_each_failure(3, |n, executed| {
+            let (sim, mut tcan) = on_bus(FULL);
+            let frames = [1, 2].map(|i| classic(STANDARD, &[]).with_event(i));
+            tcan.queue_all(&frames).unwrap();
+            let mut events = vec![];
+            let mut store = |event: TxEvent| events.push(event.marker);
+            sim.fail_after(n, executed);
+            let _ = tcan.take_tx_events(&mut store);
+            let has_failed = sim.has_failed();
+            tcan.take_tx_events(&mut store).unwrap();
+            assert_eq!(events, [1, 2], "transaction {n}");
+            has_failed
+        });
+        for_each_failure(2, |n, executed| {
+            let (sim, mut tcan) = on_bus(CONFIG);
+            sim.receive(0x708, &[]);
+            sim.fail_after(n, executed);
+            let first = tcan.take_interrupts().unwrap_or(CanInterrupts::NONE);
+            let has_failed = sim.has_failed();
+            let flags = first | tcan.take_interrupts().unwrap();
+            assert!(flags.intersects(CanInterrupts::RX_FIFO0_NEW));
+            has_failed
+        });
+        for_each_failure(3, |n, executed| {
+            let (sim, mut tcan) = on_bus(CONFIG);
+            sim.undervoltage();
+            sim.spi_error();
+            sim.fail_after(n, executed);
+            let none = (DeviceInterrupts::NONE, SpiErrors::NONE);
+            let first = tcan.take_device_interrupts().unwrap_or(none);
+            let has_failed = sim.has_failed();
+            let second = tcan.take_device_interrupts().unwrap();
+            assert_eq!(
+                first.0 | second.0,
+                DeviceInterrupts::UNDERVOLTAGE_VSUP | DeviceInterrupts::SPI_ERROR
+            );
+            let errors = SpiErrors::NOT_BYTE_ALIGNED | SpiErrors::READ_UNDERFLOW;
+            assert_eq!(first.1 | second.1, errors, "transaction {n}");
+            has_failed
+        });
+    }
+
+    /// As with an SPI failure, but dropping the future.
+    #[test]
+    fn interruption_does_not_lose_the_kind_of_spi_error() {
+        for polls in 0.. {
+            let sim = Sim::new();
+            let mut tcan = sim.async_driver(CONFIG);
+            tcan.configure().unwrap_now();
+            sim.spi_error();
+            let first = poll_times(tcan.take_device_interrupts(), polls);
+            let mut errors = first.map_or(SpiErrors::NONE, |result| result.unwrap().1);
+            errors = errors | tcan.take_device_interrupts().unwrap_now().1;
+            assert_eq!(
+                errors,
+                SpiErrors::NOT_BYTE_ALIGNED | SpiErrors::READ_UNDERFLOW,
+                "{polls} polls"
+            );
+            if first.is_some() {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn frames_can_be_queued_after_an_spi_failure() {
+        for order in [TxOrder::Fifo, TxOrder::Priority] {
+            for_each_failure(3, |n, executed| {
+                let mut config = FULL;
+                config.tx_buffers.order = order;
+                let (sim, mut tcan) = on_bus(config);
+                sim.fail_after(n, executed);
+                let result = tcan.queue_all(&[1, 2].map(|i| classic(STANDARD, &[i])));
+                let has_failed = sim.has_failed();
+                assert_eq!(result.is_err(), has_failed);
+                for i in 3..9 {
+                    tcan.queue(&classic(STANDARD, &[i])).unwrap();
+                }
+                let sent: Vec<u8> = sim.sent().iter().map(|frame| frame.data[0]).collect();
+                // Both frames or none, and never twice
+                let first = if sent.len() == 8 { 1 } else { 3 };
+                assert_eq!(sent, Vec::from_iter(first..9), "transaction {n}");
+                has_failed
+            });
+        }
+    }
+
+    #[test]
+    fn settings_that_do_not_read_back_are_reported() {
+        const WATCHDOG: Config = Config {
+            watchdog: Some(Watchdog {
+                timeout: WatchdogTimeout::S3,
+                action: WatchdogAction::PulseInhibit,
+            }),
+            ..CONFIG
+        };
+        for (config, address, mask, value) in [
+            // The TCAN4551 has no watchdog, which the README says to be reported like this
+            (WATCHDOG, 0x0800, modes::WD_EN, 0),
+            (CONFIG, regs::DEV_IE, 1 << 22, 0),
+            (CONFIG, regs::CCCR, cccr::FDOE, 0),
+            (CONFIG, regs::CCCR, cccr::CCE, 0), // Cannot be unlocked
+            (CONFIG, regs::CCCR, cccr::CCE, cccr::CCE), // Cannot be locked
+            (CONFIG, regs::NBTP, 1, 0),
+            (CONFIG, regs::MRAM, 1, 0), // The first filter
+        ] {
+            let sim = Sim::new();
+            let mut tcan = sim.driver_with(config);
+            sim.set_stuck(address, mask, value);
+            assert_eq!(tcan.configure(), Err(Error::Verify(address)));
+            sim.set_stuck(address, 0, 0);
+            tcan.configure().unwrap();
+        }
+    }
+
+    #[test]
+    fn controller_that_does_not_restart_is_reported() {
+        let sim = Sim::new();
+        let mut tcan = sim.async_driver(CONFIG);
+        tcan.configure().unwrap_now();
+        tcan.set_mode(Mode::Normal).unwrap_now();
+        tcan.restart().unwrap_now(); // It is running, so there is nothing to do
+        let error = Some(Err(Error::Verify(regs::CCCR)));
+
+        sim.bus_off();
+        sim.set_stuck(regs::CCCR, cccr::INIT, cccr::INIT);
+        assert_eq!(poll_times(tcan.restart(), usize::MAX), error);
+        sim.set_stuck(regs::CCCR, cccr::ASM, cccr::ASM);
+        let result = poll_times(tcan.leave_restricted_operation(), usize::MAX);
+        assert_eq!(result, Some(Err(Error::Verify(regs::CCCR))));
+    }
+
+    #[test]
+    fn refused_sleep_is_reported() {
+        let (sim, mut tcan) = on_bus(CONFIG);
+        sim.set_refuse_sleep(true);
+        assert_eq!(tcan.sleep(), Err(Error::ModeRefused));
+        assert!(!sim.is_asleep());
+    }
+
+    #[test]
+    fn garbage_tx_fifo_status_is_an_error() {
+        let frames = [classic(STANDARD, &[])];
+        // More free buffers than there are, and a buffer that is not a shared one
+        for status in [1 << 16 | 4, 3, 4 << 16 | 3] {
+            let (sim, mut tcan) = on_bus(FULL);
+            sim.set_stuck(regs::TXFQS, u32::MAX, status);
+            assert_eq!(tcan.queue_all(&frames), Err(Error::BadFifoStatus));
+            assert!(sim.sent().is_empty());
+        }
+    }
+
+    #[test]
+    fn queueing_needs_shared_buffers() {
+        let mut config = FULL;
+        config.tx_buffers.shared = 0;
+        let (_, mut tcan) = on_bus(config);
+        let frame = classic(STANDARD, &[]);
+        assert_eq!(tcan.queue(&frame), Err(Error::InvalidBuffer));
+        assert_eq!(tcan.queue_all(&[frame]), Err(Error::InvalidBuffer));
+    }
+
+    #[test]
+    fn state_of_every_rx_source_is_available() {
+        let (sim, mut tcan) = on_bus(FULL);
+        assert_eq!(tcan.receive(RxSource::Buffer(0)), Ok(None));
+        sim.receive(0x100, &[]);
+        let level = |tcan: &mut Driver, source| Ok(tcan.rx_fifo_status(source)?.fill_level);
+        assert_eq!(level(&mut tcan, RxSource::Fifo0), Ok(0));
+        assert_eq!(level(&mut tcan, RxSource::Fifo1), Ok(1));
+        let result: Result<_, Error<SimError>> = level(&mut tcan, RxSource::Buffer(0));
+        assert_eq!(result, Err(Error::InvalidBuffer));
+    }
+
+    #[test]
+    fn counters_that_are_off_are_left_alone() {
+        let (sim, mut tcan) = on_bus(CONFIG);
+        let traffic = sim.traffic();
+        tcan.reset_timestamp().unwrap();
+        tcan.restart_timeout().unwrap();
+        assert_eq!(sim.traffic(), traffic);
+
+        // Writing the prescaler resets the counter
+        let (sim, mut tcan) = on_bus(Config {
+            timestamps: Timestamps::Clock { prescaler: 5 },
+            ..CONFIG
+        });
+        sim.set_reg(regs::TIMESTAMP_PRESCALER, 0);
+        tcan.reset_timestamp().unwrap();
+        assert_eq!(sim.reg(regs::TIMESTAMP_PRESCALER), 5);
+    }
+
+    #[test]
+    fn errors_have_a_description() {
+        for (error, text) in [
+            (Error::Spi(SimError), "SPI error: SimError"),
+            (
+                Error::NotResponding([0xFF; 8]),
+                "not responding, device ID [FF, FF, FF, FF, FF, FF, FF, FF]",
+            ),
+            (
+                Error::Verify(0x800),
+                "register 0x0800 did not read back as written",
+            ),
+            (
+                Error::ModeRefused,
+                "the device did not enter the requested mode",
+            ),
+            (
+                Error::NotConfigured,
+                "the new configuration has not been applied",
+            ),
+            (Error::BadFifoStatus, "the status of a FIFO makes no sense"),
+            (Error::TxPending, "the TX buffer is in use"),
+            (Error::TxFull, "all shared TX buffers are in use"),
+            (Error::InvalidBuffer, "no such buffer or FIFO is configured"),
+            (
+                Error::InvalidFrame,
+                "the configuration does not allow this frame",
+            ),
+        ] {
+            assert_eq!(std::format!("{error}"), text);
+        }
     }
 }

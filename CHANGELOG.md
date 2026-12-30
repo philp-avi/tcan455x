@@ -12,6 +12,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - After `Tcan455x::set_config`, sending, receiving and reading TX events fail with the new `Error::NotConfigured` until
   `configure` has succeeded, and `is_configured` returns false. They used to access the wrong part of the message RAM.
 
+### Fixed
+
+- After a single failed SPI transaction, `Controller::service` could stop receiving, or refuse to send, for up to 250 ms.
+  With a FIFO watermark, it could also leave frames or TX events in the FIFO for that long. Either could make a FIFO
+  overflow. It now repeats the read at once.
+- `Tcan455x::take_device_interrupts` lost the `SpiErrors` if it failed or was dropped while clearing them.
+
 ### Documentation
 
 - Panics, errors, limits and side effects of the public functions.

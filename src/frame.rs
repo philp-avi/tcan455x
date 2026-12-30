@@ -510,4 +510,9 @@ mod tests {
         assert_eq!(event.timestamp, 0x1234);
         assert!(!TxEvent::decode(&element(0, 0x0048_0000, 0)).despite_cancellation);
     }
+
+    #[test]
+    fn invalid_id_has_a_description() {
+        assert_eq!(std::format!("{InvalidId}"), "the CAN ID is out of range");
+    }
 }

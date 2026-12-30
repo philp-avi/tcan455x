@@ -251,3 +251,20 @@ flags! {
 impl SpiErrors {
     pub(crate) const ALL: Self = Self(0x3F3F_0000);
 }
+
+#[cfg(test)]
+mod tests {
+    use std::format;
+
+    use super::*;
+
+    #[test]
+    fn names_of_the_set_flags_are_shown() {
+        let flags = CanInterrupts::BUS_OFF | CanInterrupts::RX_FIFO0_NEW;
+        assert_eq!(format!("{flags:?}"), "RX_FIFO0_NEW | BUS_OFF");
+        let flags = flags.without(CanInterrupts::BUS_OFF);
+        assert_eq!(format!("{flags:?}"), "RX_FIFO0_NEW");
+        assert_eq!(format!("{:?}", DeviceInterrupts::NONE), "NONE");
+        assert_eq!(format!("{:?}", SpiErrors::INTERNAL_READ), "INTERNAL_READ");
+    }
+}

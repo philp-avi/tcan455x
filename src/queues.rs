@@ -1215,4 +1215,48 @@ mod tests {
         assert_send(sender);
         assert_send(receiver);
     }
+
+    #[test]
+    fn spi_failure_does_not_stop_the_traffic() {
+        for executed in [false, true] {
+            for n in 0.. {
+                let has_failed = Cell::new(false);
+                run(CONFIG, async |mut bench| {
+                    bench.sim.fail_after(n, executed);
+                    let mut received = vec![];
+                    for i in 0..10 {
+                        // Fails while the runner does not know whether the device is on the bus
+                        let _ = bench.sender.try_send(frame(i));
+                        bench.sim.receive(0x700, &[i]);
+                        bench.settle().await;
+                        received.append(&mut bench.take_received());
+                    }
+                    has_failed.set(bench.sim.has_failed());
+                    for _ in 0..10 {
+                        bench.pass_time(100).await;
+                        received.append(&mut bench.take_received());
+                    }
+                    assert_eq!(received, Vec::from_iter(0..10), "transaction {n}");
+
+                    assert!(bench.sender.is_on_bus());
+                    bench.sender.send(frame(99)).await.unwrap();
+                    bench.settle().await;
+                    let sent = bench.sent();
+                    assert_eq!(sent.last(), Some(&99));
+                    assert!(sent.is_sorted_by(|a, b| a < b), "{sent:?}");
+                });
+                if !has_failed.get() {
+                    assert!(n > 30);
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn errors_have_a_description() {
+        assert_eq!(std::format!("{OffBus}"), "not on the bus");
+        let texts = [TrySendError::OffBus, TrySendError::Full].map(|error| std::format!("{error}"));
+        assert_eq!(texts, ["not on the bus", "the queue is full"]);
+    }
 }

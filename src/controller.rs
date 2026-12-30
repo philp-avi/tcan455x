@@ -583,7 +583,13 @@ where
     async fn supervise_configuration(&mut self) -> bool {
         if self.config_valid {
             let result = self.device.is_configured().await;
-            match self.check("read the bit timing", result) {
+            let mut is_configured = self.check("read the bit timing", result);
+            // Without this, a single bad read would stop reception until the next check
+            if is_configured != Some(true) {
+                let result = self.device.is_configured().await;
+                is_configured = self.check("read the bit timing", result);
+            }
+            match is_configured {
                 Some(true) => {
                     self.config_loss_count = 0;
                     return true;
@@ -654,7 +660,13 @@ where
     /// Keep the device in normal mode while the bus is wanted, and otherwise in standby.
     async fn supervise_mode(&mut self, on_event: &mut impl FnMut(Event<'_>)) {
         let result = self.device.mode().await;
-        match self.check("read the device mode", result) {
+        let mut mode = self.check("read the device mode", result);
+        // Without this, a single failure would stop sending until the next check
+        if mode.is_none() {
+            let result = self.device.mode().await;
+            mode = self.check("read the device mode", result);
+        }
+        match mode {
             Some(Mode::Normal) if self.bus_wanted => {
                 self.on_bus = true;
                 return;
@@ -948,7 +960,10 @@ where
     }
 
     /// Read everything from the FIFOs and buffers in [`unread`](Self::unread), as far as they are configured. Returns
-    /// how many frames and TX events there were. After an error the rest is left for the next interrupt or check.
+    /// how many frames and TX events there were.
+    ///
+    /// A failed read is repeated once, as what stays in a FIFO with a watermark does not raise the interrupt again.
+    /// If that fails too, the rest is left for the next interrupt or check.
     async fn read_unread(&mut self, on_event: &mut impl FnMut(Event<'_>)) -> usize {
         let config = *self.device.config();
         let mut count = 0;
@@ -984,34 +999,44 @@ where
         }
 
         if config.tx_events.elements > 0 && self.unread.intersects(TX_EVENT_FLAGS) {
-            let result = self
-                .device
-                .take_tx_events(&mut |event| on_event(Event::Sent(event)))
-                .await;
-            count += self.check("read the TX event FIFO", result).unwrap_or(0);
+            for _ in 0..2 {
+                let result = self
+                    .device
+                    .take_tx_events(&mut |event| on_event(Event::Sent(event)))
+                    .await;
+                if let Some(taken) = self.check("read the TX event FIFO", result) {
+                    count += taken;
+                    break;
+                }
+            }
         }
         self.unread = self.unread.without(TX_EVENT_FLAGS);
         count
     }
 
     async fn receive(&mut self, source: RxSource, on_event: &mut impl FnMut(Event<'_>)) -> usize {
-        if self.room == 0 {
-            return 0;
-        }
-        let room = &mut self.room;
-        let limit = *room;
-        // Counted one by one, as this may be interrupted
-        let mut on_frame = |frame: &RxFrame| {
-            if limit != usize::MAX {
-                *room -= 1;
+        for _ in 0..2 {
+            if self.room == 0 {
+                break;
             }
-            on_event(Event::Received(frame));
-        };
-        let result = self
-            .device
-            .receive_up_to(limit, !self.one_round, source, &mut on_frame)
-            .await;
-        self.check("receive", result).unwrap_or(0)
+            let room = &mut self.room;
+            let limit = *room;
+            // Counted one by one, as this may be interrupted
+            let mut on_frame = |frame: &RxFrame| {
+                if limit != usize::MAX {
+                    *room -= 1;
+                }
+                on_event(Event::Received(frame));
+            };
+            let result = self
+                .device
+                .receive_up_to(limit, !self.one_round, source, &mut on_frame)
+                .await;
+            if let Some(count) = self.check("receive", result) {
+                return count;
+            }
+        }
+        0
     }
 
     /// The flags of the RX FIFOs that have a watermark.
@@ -1836,5 +1861,335 @@ mod tests {
         );
         assert!(!wait_for_interrupt);
         assert!(polls <= 2 * MAX_SERVICE_PASSES + 1);
+    }
+
+    /// Let each transaction of `scenario` fail in turn, both with and without the device having executed it.
+    /// `scenario` calls [`Sim::fail_after`] with its arguments, and returns whether the failure happened.
+    fn for_each_failure(at_least: usize, mut scenario: impl FnMut(usize, bool) -> bool) {
+        for executed in [false, true] {
+            let count = (0..).take_while(|&n| scenario(n, executed)).count();
+            assert!(count >= at_least, "only {count} transactions");
+        }
+    }
+
+    #[test]
+    fn spi_failure_while_configuring_is_retried() {
+        for_each_failure(60, |n, executed| {
+            let sim = Sim::new();
+            sim.fail_after(n, executed);
+            let mut bench = Bench::new(sim);
+            assert_eq!(bench.controller.is_configured(), !bench.sim.has_failed());
+            let has_failed = !bench.controller.is_configured();
+            bench.controller.set_bus_wanted(true);
+            bench.run(1000);
+            assert!(bench.controller.is_on_bus(), "transaction {n}");
+            assert_eq!(bench.sim.resets(), 1 + usize::from(has_failed));
+            has_failed
+        });
+    }
+
+    #[test]
+    fn spi_failure_loses_no_frames_and_needs_no_reset() {
+        for config in [CONFIG, coalesced(TimeoutSource::RxFifo0)] {
+            for_each_failure(50, |n, executed| {
+                let mut bench = Bench::on_bus_with(config);
+                bench.sim.fail_after(n, executed);
+                for i in 0..20 {
+                    bench.sim.receive(0x708, &[i]);
+                    bench.run(20);
+                    assert!(bench.controller.is_on_bus(), "transaction {n}");
+                }
+                let has_failed = bench.sim.has_failed();
+                bench.run(1000);
+                let received: Vec<u8> = bench.frames.iter().map(|(_, data)| data[0]).collect();
+                assert_eq!(received, Vec::from_iter(0..20), "transaction {n}");
+                assert!(bench.controller.is_on_bus());
+                assert_eq!(bench.sim.resets(), 1);
+                has_failed
+            });
+        }
+    }
+
+    #[test]
+    fn spi_failure_loses_no_tx_events() {
+        for_each_failure(50, |n, executed| {
+            let mut bench = Bench::on_bus_with(coalesced(TimeoutSource::TxEvents));
+            bench.sim.fail_after(n, executed);
+            for i in 0..20 {
+                // If this is what fails, the frame may have been sent or not
+                let _ = bench.controller.queue(&frame(i).with_event(i));
+                bench.run(20);
+            }
+            let has_failed = bench.sim.has_failed();
+            bench.run(1000);
+            let sent = bench.sim.sent();
+            assert!(sent.len() >= 19);
+            let sent: Vec<u8> = sent.iter().map(|frame| frame.data[0]).collect();
+            let events: Vec<u8> = bench.sent.iter().map(|event| event.marker).collect();
+            assert_eq!(events, sent, "transaction {n}");
+            has_failed
+        });
+    }
+
+    #[test]
+    fn spi_failure_does_not_prevent_recovery() {
+        let faults: [fn(&Sim); 6] = [
+            Sim::bus_off,
+            Sim::undervoltage,
+            Sim::fall_asleep,
+            Sim::ram_access_failure,
+            Sim::spi_error,
+            Sim::power_cycle,
+        ];
+        for (i, fault) in faults.iter().enumerate() {
+            for_each_failure(10, |n, executed| {
+                let mut bench = Bench::on_bus();
+                bench.sim.set_bus_busy(true);
+                bench.controller.queue(&frame(1)).unwrap();
+                fault(&bench.sim);
+                bench.sim.fail_after(n, executed);
+                bench.run(3000);
+                let has_failed = bench.sim.has_failed();
+                // The failure may have been in the last check
+                bench.run(500);
+                bench.sim.set_bus_busy(false);
+                assert!(bench.controller.is_on_bus(), "fault {i}, transaction {n}");
+                let sent = bench.sim.sent().len();
+                bench.controller.queue(&frame(2)).unwrap();
+                assert_eq!(bench.sim.sent().len(), sent + 1, "fault {i}");
+                // Only a counted number of transactions, as the regular checks never end
+                has_failed && n < 100
+            });
+        }
+    }
+
+    #[test]
+    fn spi_outage_is_survived_without_a_reset() {
+        let mut bench = Bench::on_bus();
+        bench.sim.set_disconnected(true);
+        bench.run(20_000);
+        assert!(!bench.controller.is_on_bus());
+        assert_eq!(bench.controller.queue(&frame(1)), Err(SendError::OffBus));
+        bench.sim.receive(0x708, &[1]);
+        bench.run(1000);
+        bench.sim.set_disconnected(false);
+        bench.run(1000);
+        assert!(bench.controller.is_on_bus());
+        assert_eq!((bench.frames.len(), bench.sim.resets()), (1, 1));
+    }
+
+    #[test]
+    fn spi_failure_while_sending_is_returned() {
+        for_each_failure(2, |n, executed| {
+            let mut bench = Bench::on_bus();
+            bench.sim.set_bus_busy(true);
+            bench.controller.transmit(0, &frame(1)).unwrap();
+            // The buffer is in use, so this cancels the frame in it
+            bench.sim.fail_after(n, executed);
+            let result = bench.controller.transmit(0, &frame(2));
+            let has_failed = bench.sim.has_failed();
+            let error = if has_failed {
+                SendError::Device
+            } else {
+                SendError::Full
+            };
+            assert_eq!(result, Err(error));
+            has_failed
+        });
+    }
+
+    #[test]
+    fn spi_failure_while_leaving_the_bus_is_retried() {
+        for_each_failure(3, |n, executed| {
+            let mut bench = Bench::on_bus();
+            bench.sim.set_bus_busy(true);
+            bench.controller.queue(&frame(1)).unwrap();
+            bench.sim.fail_after(n, executed);
+            bench.controller.set_bus_wanted(false);
+            let has_failed = bench.sim.has_failed();
+            assert!(!bench.controller.is_on_bus());
+            bench.run(500);
+            assert_eq!(bench.mode(), Mode::Standby, "transaction {n}");
+            has_failed
+        });
+    }
+
+    #[test]
+    fn spi_failure_while_falling_asleep_is_recovered_from() {
+        for_each_failure(60, |n, executed| {
+            let mut bench = Bench::on_bus();
+            bench.sim.fail_after(n, executed);
+            let is_asleep = bench.controller.sleep();
+            let has_failed = bench.sim.has_failed();
+            assert_eq!(is_asleep, !has_failed);
+            assert_eq!(bench.controller.is_asleep(), is_asleep);
+            if has_failed {
+                bench.run(500);
+                assert!(bench.controller.is_configured(), "transaction {n}");
+                assert_eq!(bench.mode(), Mode::Standby);
+            }
+            has_failed
+        });
+    }
+
+    #[test]
+    fn spi_failure_while_waking_up_is_recovered_from() {
+        for_each_failure(60, |n, executed| {
+            let mut bench = Bench::on_bus();
+            assert!(bench.controller.sleep());
+            bench.sim.wake(true);
+            bench.sim.fail_after(n, executed);
+            bench.service();
+            let has_failed = bench.sim.has_failed();
+            bench.run(1000);
+            assert_eq!(bench.woken, [WakeSource::Bus], "transaction {n}");
+            assert!(bench.controller.is_configured());
+            has_failed
+        });
+    }
+
+    #[test]
+    fn controller_that_does_not_restart_is_retried() {
+        let mut bench = Bench::on_bus();
+        bench.sim.bus_off();
+        let init = regs::cccr::INIT;
+        bench.sim.set_stuck(regs::CCCR, init, init);
+        bench.run(5000);
+        assert!(!bench.controller.is_on_bus());
+        bench.sim.set_stuck(regs::CCCR, 0, 0);
+        bench.run(500);
+        assert!(bench.controller.is_on_bus());
+    }
+
+    #[test]
+    fn power_cycle_ends_sleep() {
+        let mut bench = Bench::on_bus();
+        assert!(bench.controller.sleep());
+        bench.sim.power_cycle();
+        bench.run(500);
+        assert_eq!(bench.woken, [WakeSource::Other]);
+        assert!(bench.controller.is_configured());
+    }
+
+    #[test]
+    fn unconfigured_device_is_not_put_to_sleep() {
+        let sim = Sim::new();
+        sim.set_unpowered(Some(0xFF));
+        let mut bench = Bench::new(sim);
+        let traffic = bench.sim.traffic();
+        assert!(!bench.controller.sleep());
+        assert!(!bench.controller.is_asleep());
+        assert_eq!(bench.sim.traffic(), traffic);
+    }
+
+    #[test]
+    fn end_of_bus_off_is_only_reported() {
+        let mut bench = Bench::on_bus();
+        // Without the bus-off status
+        bench.sim.set_reg(regs::IR, CanInterrupts::BUS_OFF.bits());
+        bench.run(10);
+        assert_eq!(bench.interrupts, CanInterrupts::BUS_OFF);
+        assert!(bench.controller.is_on_bus());
+    }
+
+    #[test]
+    fn continuous_timeout_is_only_reported() {
+        let mut bench = Bench::on_bus_with(Config {
+            timeout: Some(Timeout {
+                source: TimeoutSource::Continuous,
+                period: 1000,
+            }),
+            ..CONFIG
+        });
+        bench.sim.set_reg(regs::IR, CanInterrupts::TIMEOUT.bits());
+        assert!(bench.service());
+        assert_eq!(bench.interrupts, CanInterrupts::TIMEOUT);
+        assert!(bench.frames.is_empty() && !bench.sim.interrupt_asserted());
+    }
+
+    #[test]
+    fn bus_errors_are_reported_in_listen_only_mode() {
+        for_each_failure(3, |n, executed| {
+            let mut bench = Bench::on_bus_with(Config {
+                operation: Operation::ListenOnly,
+                ..CONFIG
+            });
+            let error = CanInterrupts::PROTOCOL_ERROR_ARBITRATION;
+            bench.sim.set_reg(regs::IR, error.bits());
+            bench.sim.set_reg(regs::PSR, 0x0000_0702); // Form error
+            bench.sim.fail_after(n, executed);
+            bench.run(50);
+            let has_failed = bench.sim.has_failed();
+            bench.run(1000);
+            assert_eq!(bench.interrupts, error, "transaction {n}");
+            assert!(bench.controller.is_on_bus());
+            has_failed
+        });
+    }
+
+    #[test]
+    fn send_errors_have_a_description() {
+        for (error, text) in [
+            (SendError::OffBus, "not on the bus"),
+            (SendError::Full, "the TX buffers are in use"),
+            (
+                SendError::InvalidFrame,
+                "the configuration does not allow this frame",
+            ),
+            (SendError::InvalidBuffer, "no such TX buffer is configured"),
+            (SendError::Device, "accessing the device failed"),
+        ] {
+            assert_eq!(std::format!("{error}"), text);
+        }
+    }
+
+    #[cfg(feature = "log")]
+    #[test]
+    fn problems_are_logged() {
+        use crate::logging::capture;
+
+        capture::start();
+        let sim = Sim::new();
+        sim.set_unpowered(Some(0xFF));
+        let mut bench = Bench::with_config(
+            sim,
+            Config {
+                operation: Operation::ListenOnly,
+                ..CONFIG
+            },
+        );
+        let id = "[FF, FF, FF, FF, FF, FF, FF, FF]";
+        assert_eq!(
+            capture::take(),
+            [std::format!(
+                "TCAN455x not responding (device ID {id}), is 12 V applied? Retrying"
+            )]
+        );
+
+        // Another reason for failing is not logged until it has worked once
+        bench.sim.set_unpowered(None);
+        bench.controller.set_bus_wanted(true);
+        bench.run(1000);
+        assert_eq!(
+            capture::take()[..2],
+            ["TCAN455x configured, in standby", "TCAN455x is on the bus"]
+        );
+
+        bench.sim.set_reg(regs::IR, 1 << 27);
+        bench.sim.set_reg(regs::PSR, 0x0000_0702);
+        bench.run(10);
+        let logged = capture::take();
+        let expected = "CAN protocol error: Form, data phase: NoChange";
+        assert!(logged.iter().any(|line| line == expected), "{logged:?}");
+
+        // Not for each of the many attempts
+        bench.sim.set_disconnected(true);
+        bench.run(4000);
+        assert_eq!(
+            capture::take(),
+            ["TCAN455x: failed to read the bit timing: Spi(SimError)"]
+        );
+        bench.run(5000);
+        assert_eq!(capture::take().len(), 1);
     }
 }

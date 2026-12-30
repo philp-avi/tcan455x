@@ -307,4 +307,39 @@ mod tests {
         );
         assert!(FifoStatus::decode(0x0100_0000).full);
     }
+
+    #[test]
+    fn every_error_and_activity_is_decoded() {
+        use BusError as E;
+        let errors = [
+            E::None,
+            E::Stuff,
+            E::Form,
+            E::Acknowledge,
+            E::Bit1,
+            E::Bit0,
+            E::Crc,
+            E::NoChange,
+        ];
+        for (code, error) in (0..).zip(errors) {
+            let status = ProtocolStatus::decode(code | (7 - code) << 8);
+            assert_eq!(status.last_error, error);
+            assert_eq!(status.last_data_error, errors[7 - code as usize]);
+        }
+        use Activity as A;
+        let activities = [A::Synchronizing, A::Idle, A::Receiving, A::Transmitting];
+        for (code, activity) in (0..).zip(activities) {
+            assert_eq!(ProtocolStatus::decode(code << 3).activity, activity);
+        }
+    }
+
+    #[test]
+    fn every_storage_of_a_priority_frame_is_decoded() {
+        use HighPriorityStorage as S;
+        let storages = [S::NotInFifo, S::Lost, S::Fifo0(5), S::Fifo1(5)];
+        for (code, storage) in (0..).zip(storages) {
+            let status = HighPriorityStatus::decode(code << 6 | 5);
+            assert_eq!(status.storage, storage);
+        }
+    }
 }

@@ -40,6 +40,42 @@ impl<T: Debug> Display for Hex<T> {
     }
 }
 
+/// Collects what the current thread logs, which with the usual test runner is one test.
+#[cfg(all(test, feature = "log"))]
+pub(crate) mod capture {
+    use std::{cell::RefCell, string::String, string::ToString, thread_local, vec::Vec};
+
+    thread_local! {
+        static LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct Logger;
+
+    impl log::Log for Logger {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            LINES.with_borrow_mut(|lines| lines.push(record.args().to_string()));
+        }
+
+        fn flush(&self) {}
+    }
+
+    pub fn start() {
+        // Fails if another test has done it
+        let _ = log::set_logger(&Logger);
+        log::set_max_level(log::LevelFilter::Info);
+        take();
+    }
+
+    /// What was logged since the last call.
+    pub fn take() -> Vec<String> {
+        LINES.take()
+    }
+}
+
 #[cfg(feature = "defmt")]
 impl<T: Debug> defmt::Format for Hex<T> {
     fn format(&self, f: defmt::Formatter<'_>) {

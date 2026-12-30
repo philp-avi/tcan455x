@@ -1463,4 +1463,41 @@ mod tests {
         };
         assert_eq!(config.enabled_interrupts().bits(), 0x0226_A0EE);
     }
+
+    #[test]
+    fn impossible_bit_timings_are_refused() {
+        const CLOCK: Clock = Clock::Mhz40;
+        assert_eq!(BitTiming::nominal(CLOCK, 2_000_000, 800), None);
+        assert_eq!(BitTiming::nominal(CLOCK, 0, 800), None);
+        assert_eq!(BitTiming::data(CLOCK, 10_000_000, 800), None);
+        assert_eq!(BitTiming::data(CLOCK, 1_000_000, 1000), None);
+        // The nominal segment after the sample point would have a single quantum
+        assert_eq!(BitTiming::nominal(CLOCK, 1_000_000, 975), None);
+    }
+
+    /// The prescaler has to be 1 or 2 for it.
+    #[test]
+    fn slow_data_phase_has_no_delay_compensation() {
+        let config = Config::DEFAULT
+            .with_bit_rates(100_000, Some(100_000))
+            .validated();
+        let fd = config.fd.unwrap();
+        assert!(fd.timing.prescaler > 2);
+        assert_eq!(fd.delay_compensation, None);
+        assert_eq!((config.dbtp() & 1 << 23, config.tdcr()), (0, 0));
+        assert_ne!(Config::DEFAULT.dbtp() & 1 << 23, 0);
+    }
+
+    #[test]
+    fn overwriting_and_the_spi_error_pin_are_encoded() {
+        let mut config = Config::DEFAULT;
+        assert_eq!(config.rxf0c() >> 31, 0);
+        config.rx_fifo0.overwrite = true;
+        assert_eq!(config.validated().rxf0c() >> 31, 1);
+
+        // GPIO1_GPO_CONFIG in DS table 15
+        assert_eq!(config.modes() >> 10 & 0b11, 0b01);
+        config.pins.gpio1 = Gpio1::SpiError;
+        assert_eq!(config.modes() >> 10 & 0b11, 0b00);
+    }
 }

@@ -231,4 +231,15 @@ mod tests {
             TxFrame::classic(Id::Standard(0x700), &[4, 5]).unwrap()
         );
     }
+
+    #[test]
+    fn other_errors_are_returned() {
+        let mut can = Sim::new().driver_with(CONFIG);
+        can.configure().unwrap();
+        let id = StandardId::new(0x123).unwrap();
+        let frame = TxFrame::classic(id, &[]).unwrap().with_event(1); // There is no FIFO for it
+        let error = embedded_can::blocking::Can::transmit(&mut can, &frame).unwrap_err();
+        assert_eq!(error, Error::InvalidFrame);
+        assert_eq!(embedded_can::Error::kind(&error), ErrorKind::Other);
+    }
 }

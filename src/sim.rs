@@ -118,6 +118,13 @@ struct State {
     /// It has been in normal mode since the last reset.
     was_normal: bool,
     refuse_normal: bool,
+    refuse_sleep: bool,
+    /// The SPI transaction with this number fails, after the device has executed it or without that.
+    failure: Option<(usize, bool)>,
+    /// Every SPI transaction fails.
+    is_disconnected: bool,
+    /// Bits that read as this value, whatever was written: address to mask and value.
+    stuck: HashMap<u16, (u32, u32)>,
     /// Chip select was left asserted by an interrupted transaction.
     selected: bool,
     /// Frames that arrive after the transaction with this number.
@@ -340,6 +347,9 @@ impl State {
 
         let mut value = value & !modes::WD_BIT_SET;
         let mode = value & modes::MODE_MASK;
+        if self.refuse_sleep && mode == modes::MODE_SLEEP {
+            return;
+        }
         // The real device keeps its registers and SPI on in this case
         if mode == modes::MODE_SLEEP && !self.was_normal {
             // The registers lose their power
@@ -649,6 +659,10 @@ impl Sim {
             asleep: false,
             was_normal: false,
             refuse_normal: false,
+            refuse_sleep: false,
+            failure: None,
+            is_disconnected: false,
+            stuck: HashMap::new(),
             selected: false,
             arriving: Vec::new(),
             traffic: (0, 0),
@@ -701,6 +715,30 @@ impl Sim {
 
     pub fn set_refuse_normal(&self, refuse: bool) {
         self.0.borrow_mut().refuse_normal = refuse;
+    }
+
+    pub fn set_refuse_sleep(&self, refuse: bool) {
+        self.0.borrow_mut().refuse_sleep = refuse;
+    }
+
+    /// After this many more transactions one fails, either after the device has `executed` it or without that.
+    pub fn fail_after(&self, transactions: usize, executed: bool) {
+        let mut state = self.0.borrow_mut();
+        state.failure = Some((state.traffic.0 + transactions + 1, executed));
+    }
+
+    /// Whether the transaction chosen with [`fail_after`](Self::fail_after) has failed. If not, it no longer will.
+    pub fn has_failed(&self) -> bool {
+        self.0.borrow_mut().failure.take().is_none()
+    }
+
+    pub fn set_disconnected(&self, disconnected: bool) {
+        self.0.borrow_mut().is_disconnected = disconnected;
+    }
+
+    /// The driver reads these bits of a register as in `value`, whatever it writes. An empty mask ends this.
+    pub fn set_stuck(&self, address: u16, mask: u32, value: u32) {
+        self.0.borrow_mut().stuck.insert(address, (mask, value));
     }
 
     /// While the bus is busy, frames to send stay pending.
@@ -860,14 +898,27 @@ impl Sim {
             && (lines != 0 || state.get(regs::DEV_IR) & device_enabled != 0)
     }
 
-    fn transaction(&self, bytes: &mut [u8]) {
+    fn transaction(&self, bytes: &mut [u8]) -> Result<(), SimError> {
         let mut state = self.0.borrow_mut();
         assert!(!state.selected, "the previous transaction has not ended");
         state.traffic.0 += 1;
         state.traffic.1 += bytes.len();
+        let mut result = Ok(());
+        if state.is_disconnected {
+            return Err(SimError);
+        }
+        if let Some((number, executed)) = state.failure
+            && number == state.traffic.0
+        {
+            state.failure = None;
+            result = Err(SimError);
+            if !executed {
+                return result;
+            }
+        }
         if state.unpowered.is_some() || state.asleep {
             bytes.fill(state.unpowered.unwrap_or(0xFF));
-            return;
+            return result;
         }
         let (header, data) = bytes.split_at_mut(4);
         let address = u16::from_be_bytes([header[1], header[2]]);
@@ -881,7 +932,11 @@ impl Sim {
 
         for (address, word) in (address..).step_by(4).zip(data.as_chunks_mut::<4>().0) {
             match header[0] {
-                0x41 => word.copy_from_slice(&state.get(address).to_be_bytes()),
+                0x41 => {
+                    let (mask, value) = state.stuck.get(&address).copied().unwrap_or_default();
+                    let value = state.get(address) & !mask | value & mask;
+                    word.copy_from_slice(&value.to_be_bytes());
+                }
                 0x61 => state.write(address, u32::from_be_bytes(*word)),
                 opcode => panic!("bad opcode {opcode:#04X}"),
             }
@@ -894,6 +949,17 @@ impl Sim {
         {
             state.receive(&frame);
         }
+        result
+    }
+}
+
+/// The error of the simulated SPI driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SimError;
+
+impl embedded_hal::spi::Error for SimError {
+    fn kind(&self) -> embedded_hal::spi::ErrorKind {
+        embedded_hal::spi::ErrorKind::Other
     }
 }
 
@@ -902,17 +968,16 @@ pub struct SimReset(Sim);
 pub struct SimDelay;
 
 impl SpiErrorType for SimSpi {
-    type Error = Infallible;
+    type Error = SimError;
 }
 
 impl SpiDevice for SimSpi {
-    fn transaction(&mut self, operations: &mut [Operation<'_, u8>]) -> Result<(), Infallible> {
+    fn transaction(&mut self, operations: &mut [Operation<'_, u8>]) -> Result<(), SimError> {
         match operations {
             [Operation::Write(bytes)] => self.0.transaction(&mut bytes.to_vec()),
             [Operation::TransferInPlace(bytes)] => self.0.transaction(bytes),
             _ => panic!("the driver uses single-operation transactions"),
         }
-        Ok(())
     }
 }
 
@@ -941,14 +1006,11 @@ impl DelayNs for SimDelay {
 pub struct AsyncSim(Sim);
 
 impl SpiErrorType for AsyncSim {
-    type Error = Infallible;
+    type Error = SimError;
 }
 
 impl embedded_hal_async::spi::SpiDevice for AsyncSim {
-    async fn transaction(
-        &mut self,
-        operations: &mut [Operation<'_, u8>],
-    ) -> Result<(), Infallible> {
+    async fn transaction(&mut self, operations: &mut [Operation<'_, u8>]) -> Result<(), SimError> {
         if !operations.is_empty() {
             yield_now().await;
             SimSpi(self.0.clone()).transaction(operations)?;
