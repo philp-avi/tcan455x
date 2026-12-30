@@ -27,9 +27,9 @@ use tcan455x::{
     Mode, OffBus, Queues, RxFrame, RxSource, SendError, SpiErrors, StandardFilter, Tcan455x,
     TrySendError, TxFrame, WakeSource, blocking,
     config::{
-        BitTiming, Clock, DataSize, Fd, Gpio1, Gpo2, Operation, Pins, RxBuffers, RxFifo, Timeout,
-        TimeoutSource, Timestamps, TransmitOutput, TxBuffers, TxEvents, TxOrder, Unmatched,
-        WakePin, Watchdog, WatchdogAction, WatchdogTimeout,
+        BitTiming, Clock, DataSize, DelayCompensation, Fd, Gpio1, Gpo2, Operation, Pins, RxBuffers,
+        RxFifo, Timeout, TimeoutSource, Timestamps, TransmitOutput, TxBuffers, TxEvents, TxOrder,
+        Unmatched, WakePin, Watchdog, WatchdogAction, WatchdogTimeout,
     },
     filter::DebugMessage,
     split,
@@ -2220,23 +2220,42 @@ async fn external_loopback(board: &mut Board) -> TestResult {
     Ok(())
 }
 
-/// Only this path has a transceiver delay to compensate.
+/// In normal mode the device sees its own bits through the transceiver, unlike in loopback. Without another node the
+/// acknowledgement is missing, but that comes after the data phase.
+///
+/// Not at 4 or 5 Mbps: with nothing connected there is no termination, and the bus returns to recessive too slowly.
 async fn delay_compensation(board: &mut Board) -> TestResult {
-    for data in [2_000_000, 5_000_000] {
-        let config = Config {
-            operation: Operation::ExternalLoopback,
-            fd: Some(Fd::new(BitTiming::data(Clock::Mhz40, data, 750).unwrap())),
-            ..BASE
-        };
-        let mut device = on_bus(&mut board.spi, &mut board.reset, config).await?;
-        for number in 0..20 {
-            let frame = TxFrame::fd(Id::Extended(number), &[0x55; 64], true).unwrap();
-            round_trip(&mut device, &frame).await?;
+    for (data, bit_length) in [(2_000_000, 20), (2_500_000, 16)] {
+        let fd = Fd::new(BitTiming::data(Clock::Mhz40, data, 750).unwrap());
+        let compensation = fd.delay_compensation.unwrap();
+        // The second one looks at the next bit
+        for (offset, is_right) in [(compensation.offset, true), (bit_length + 2, false)] {
+            let config = Config {
+                operation: Operation::Normal,
+                fd: Some(Fd {
+                    delay_compensation: Some(DelayCompensation {
+                        offset,
+                        ..compensation
+                    }),
+                    ..fd
+                }),
+                ..BASE
+            };
+            let mut device = on_bus(&mut board.spi, &mut board.reset, config).await?;
+            device.protocol_status().await?;
+            let frame = TxFrame::fd(Id::Extended(1), &[0x55; 64], true).unwrap();
+            device.queue(&frame).await?;
+            wait_until_sent(&mut device).await?;
+            let status = device.protocol_status().await?;
+            let ns = u32::from(status.delay_compensation.saturating_sub(offset)) * 25;
+            info!("  {ns} ns at {data} bit/s, {:?}", status.last_data_error);
+            check!((50..=255).contains(&ns)); // Of the transceiver, both ways
+            // After a bit rate switch this has the result of the whole frame. A bit that is sampled at the wrong time
+            // is another error, before the acknowledgement.
+            let is_complete = status.last_data_error == BusError::Acknowledge;
+            check_eq!(is_complete, is_right, (data, offset));
+            device.set_mode(Mode::Standby).await?;
         }
-        let status = device.protocol_status().await?;
-        info!("  {} at {data} bit/s", status.delay_compensation);
-        check!(status.delay_compensation > 0);
-        check_eq!(device.error_counters().await?.logged, 0, data);
     }
     Ok(())
 }
