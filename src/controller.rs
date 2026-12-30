@@ -98,7 +98,8 @@ pub enum Event<'a> {
     Sent(TxEvent),
     /// The CAN controller raised interrupts. They have been cleared, and handled as far as the driver needs.
     Interrupts(CanInterrupts),
-    /// As above, for the device. The SPI errors are set if [`DeviceInterrupts::SPI_ERROR`] is.
+    /// The device raised interrupts. They have been cleared, and handled as far as the driver needs. The SPI errors are
+    /// set if [`DeviceInterrupts::SPI_ERROR`] is.
     DeviceInterrupts(DeviceInterrupts, SpiErrors),
     /// The device was woken from the sleep mode entered with [`Controller::sleep`]. It has been configured again
     /// and is in standby.
@@ -110,7 +111,8 @@ pub enum Event<'a> {
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub enum SendError {
-    /// The device is not on the bus. Frames are not accepted then, as they would be sent late.
+    /// The device is not on the bus, see [`Controller::is_on_bus`]. Frames are not accepted then, as they would be sent
+    /// late.
     OffBus,
     /// The TX buffer, or every shared one, holds a frame that has not been sent.
     Full,
@@ -152,8 +154,37 @@ pub enum WakeSource {
 /// [`blocking::Controller`](crate::blocking::Controller) is the version without async.
 ///
 /// The futures can be dropped at any point, for example by a timeout. No received frame or TX event is lost or repeated,
-/// except that a frame in an RX buffer may be repeated. Call [`service`](Self::service) again soon to finish what was
-/// interrupted.
+/// except that a frame in an RX buffer, or in a FIFO with a single element, may be repeated. Call
+/// [`service`](Self::service) again soon to finish what was interrupted.
+///
+/// ```
+/// use core::convert::Infallible;
+///
+/// use embedded_hal::digital::{InputPin, OutputPin};
+/// use embedded_hal_async::{delay::DelayNs, spi::SpiDevice};
+/// use tcan455x::{Controller, Event, Tcan455x};
+///
+/// async fn run(
+///     device: Tcan455x<impl SpiDevice, impl OutputPin<Error = Infallible>, impl DelayNs>,
+///     mut interrupt: impl InputPin<Error = Infallible>,
+///     mut timer: impl DelayNs,
+///     now_ms: impl Fn() -> u64,
+/// ) {
+///     let mut controller = Controller::start(device, now_ms()).await;
+///     controller.set_bus_wanted(true).await;
+///     loop {
+///         controller
+///             .service(now_ms(), &mut || interrupt.is_low().unwrap(), &mut |event| {
+///                 if let Event::Received(frame) = event {
+///                     log::info!("{:?}: {:02X?}", frame.id, frame.data());
+///                 }
+///             })
+///             .await;
+///         // Better: wait for nINT, for at most 50 ms
+///         timer.delay_ms(1).await;
+///     }
+/// }
+/// ```
 pub struct Controller<SPI, RST, D, const N: usize = DEFAULT_BUFFER_BYTES> {
     device: Tcan455x<SPI, RST, D, N>,
 
@@ -168,6 +199,7 @@ pub struct Controller<SPI, RST, D, const N: usize = DEFAULT_BUFFER_BYTES> {
 
     asleep: bool,
     bus_wanted: bool,
+    /// In normal mode, also during bus-off.
     on_bus: bool,
     mode_refused: bool,
     last_mode_request_ms: u64,
@@ -250,11 +282,6 @@ where
         self.device
     }
 
-    /// Whether frames would be sent now, rather than be dropped later.
-    pub(crate) fn can_send(&self) -> bool {
-        self.configured && self.on_bus && self.bus_off_since_ms.is_none()
-    }
-
     /// Whether `service` has something to receive once there is room.
     pub(crate) fn has_unread(&self) -> bool {
         self.configured && self.unread.intersects(RX_FLAGS)
@@ -276,9 +303,12 @@ where
         self.configured
     }
 
-    /// The device is configured and in normal mode.
+    /// Whether frames can be sent: when last checked, the device was configured, in normal mode and not bus-off.
+    ///
+    /// After a bus-off this is false until the recovery starts, about a second later. The device then still waits for the
+    /// bus to be idle 129 times before it sends anything (DS 8.6.4.15).
     pub fn is_on_bus(&self) -> bool {
-        self.on_bus
+        self.configured && self.on_bus && self.bus_off_since_ms.is_none()
     }
 
     /// Allow the device into normal mode, or take it back to standby. In standby it neither transmits nor
@@ -306,7 +336,10 @@ where
 
     /// Put the device in sleep mode until it is woken by the bus, the WAKE pin or [`wake`](Self::wake). Returns
     /// whether that succeeded. After waking, the device stays in standby until
-    /// [`set_bus_wanted`](Self::set_bus_wanted).
+    /// [`set_bus_wanted`](Self::set_bus_wanted). That also goes for a failed attempt, after which
+    /// [`service`](Self::service) configures the device again.
+    ///
+    /// If the device is not configured, this returns false without doing or logging anything.
     pub async fn sleep(&mut self) -> bool {
         if !self.configured {
             return false;
@@ -329,7 +362,9 @@ where
         self.asleep
     }
 
-    /// End sleep mode by resetting the device.
+    /// End sleep mode by resetting and configuring the device. Does nothing if it is not [asleep](Self::is_asleep).
+    ///
+    /// This does not cause an [`Event::Woken`]. If configuring fails, [`service`](Self::service) keeps retrying.
     pub async fn wake(&mut self) {
         if self.asleep {
             self.asleep = false;
@@ -337,7 +372,12 @@ where
         }
     }
 
-    /// Change the configuration. Returns whether the device accepted it. It goes back on the bus if that is wanted.
+    /// Change the configuration. Returns whether the device accepted it. It goes back on the bus if that is wanted. If it
+    /// failed, [`service`](Self::service) keeps retrying with the new configuration.
+    ///
+    /// # Panics
+    ///
+    /// If the configuration is not possible, see [`Config::validated`].
     pub async fn reconfigure(&mut self, config: Config) -> bool {
         self.device.set_config(config);
         self.asleep = false;
@@ -347,7 +387,8 @@ where
     }
 
     /// Reset the watchdog timer, if it is configured. The first time starts it, also after a reconfiguration. The
-    /// driver never does this itself, as that would not show that the application is still working.
+    /// driver never does this itself, as that would not show that the application is still working. Does nothing while
+    /// the device is not configured.
     pub async fn feed_watchdog(&mut self) {
         if self.configured && self.device.config().watchdog.is_some() {
             let result = self.device.feed_watchdog().await;
@@ -355,7 +396,16 @@ where
         }
     }
 
-    /// The register-level driver, for status, counters, cancellation and tests. Do not change the mode with it.
+    /// The register-level driver, for status, counters, cancellation and tests.
+    ///
+    /// The controller does not notice what is done with it, so do not use these methods:
+    /// - [`set_mode`](Tcan455x::set_mode): use [`set_bus_wanted`](Self::set_bus_wanted).
+    /// - [`sleep`](Tcan455x::sleep): use the controller's [`sleep`](Self::sleep).
+    /// - [`set_config`](Tcan455x::set_config), [`configure`](Tcan455x::configure) and
+    ///   [`software_reset`](Tcan455x::software_reset): use [`reconfigure`](Self::reconfigure).
+    /// - [`take_interrupts`](Tcan455x::take_interrupts) and
+    ///   [`take_device_interrupts`](Tcan455x::take_device_interrupts): the controller would miss the flags that these
+    ///   clear. [`service`](Self::service) reports them as [`Event`]s.
     pub fn device(&mut self) -> &mut Tcan455x<SPI, RST, D, N> {
         &mut self.device
     }
@@ -365,7 +415,7 @@ where
     /// If the buffer's previous frame is still waiting to be sent, this returns [`SendError::Full`] and drops that one,
     /// so that the buffer is soon free for a newer one.
     pub async fn transmit(&mut self, buffer: u8, frame: &TxFrame) -> Result<(), SendError> {
-        if !self.on_bus {
+        if !self.is_on_bus() {
             return Err(SendError::OffBus);
         }
         let mut result = self.device.transmit(buffer, frame).await;
@@ -380,7 +430,7 @@ where
 
     /// Send a frame from the next free shared TX buffer, whose index is returned.
     pub async fn queue(&mut self, frame: &TxFrame) -> Result<u8, SendError> {
-        if !self.on_bus {
+        if !self.is_on_bus() {
             return Err(SendError::OffBus);
         }
         let result = self.device.queue(frame).await;
@@ -388,9 +438,9 @@ where
     }
 
     /// Send as many of these frames as there are free shared TX buffers, see [`Tcan455x::queue_all`]. Returns how many
-    /// that are, which may be none.
+    /// that are, which may be none. If one of them is an [`InvalidFrame`](SendError::InvalidFrame), none is sent.
     pub async fn queue_all(&mut self, frames: &[TxFrame]) -> Result<usize, SendError> {
-        if !self.on_bus {
+        if !self.is_on_bus() {
             return Err(SendError::OffBus);
         }
         let result = self.device.queue_all(frames).await;
@@ -408,6 +458,12 @@ where
     }
 
     /// Do everything that is due. Call this when nINT is asserted and at least every 100 ms.
+    ///
+    /// - `now_ms` is the current time, from the same clock as for [`start`](Self::start).
+    /// - `interrupt_asserted` returns whether nINT is asserted, which is when the pin is **low**. It is called several
+    ///   times.
+    /// - `on_event` is called for everything that happened, before this returns. Keep it short, as frames may be lost
+    ///   if it takes long.
     ///
     /// Returns false if waiting for nINT is pointless until the next periodic call, because the device is not
     /// configured or its interrupt is stuck. In sleep mode nINT signals the wake-up.
@@ -1186,16 +1242,25 @@ mod tests {
     #[test]
     fn bus_off_recovers_after_a_second_without_sending_stale_frames() {
         let mut bench = Bench::on_bus();
+        bench.sim.set_bus_busy(true);
+        bench.controller.transmit(0, &frame(1)).unwrap(); // Stuck behind the bus-off
         bench.sim.bus_off();
         bench.run(10);
-        bench.controller.transmit(0, &frame(1)).unwrap(); // Stuck behind the bus-off
+        assert!(!bench.controller.is_on_bus());
+        let result = bench.controller.queue(&frame(2));
+        assert_eq!(result, Err(SendError::OffBus));
 
         bench.run(900);
+        assert!(!bench.controller.is_on_bus());
+        bench.sim.set_bus_busy(false);
         assert_ne!(bench.sim.reg(regs::CCCR) & regs::cccr::INIT, 0);
         bench.run(200);
         assert_eq!(bench.sim.reg(regs::CCCR) & regs::cccr::INIT, 0);
         assert!(bench.sim.sent().is_empty());
         assert_eq!(bench.sim.reg(regs::TXBRP), 0);
+        assert!(bench.controller.is_on_bus());
+        bench.controller.queue(&frame(3)).unwrap();
+        assert_eq!(bench.sim.sent().len(), 1);
     }
 
     #[test]

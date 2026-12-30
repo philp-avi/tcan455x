@@ -64,9 +64,13 @@ fn run<F: Future>(future: F) -> F::Output {
 }
 
 macro_rules! forward {
-    ($($vis:vis fn $name:ident(&mut self $(, $arg:ident: $type:ty)*) $(-> $output:ty)?;)*) => {
+    ($async_type:literal: $($(#[$doc:meta])* $vis:vis fn $name:ident(&mut self $(, $arg:ident: $type:ty)*) $(-> $output:ty)?;)*) => {
         $(
-            /// See the method with this name of the async version.
+            $(#[$doc])*
+            ///
+            #[doc = concat!(
+                "See [`", $async_type, "::", stringify!($name), "`](crate::", $async_type, "::", stringify!($name), ")."
+            )]
             $vis fn $name(&mut self $(, $arg: $type)*) $(-> $output)? {
                 run(self.0.$name($($arg),*))
             }
@@ -81,6 +85,10 @@ pub struct Tcan455x<SPI, RST, D, const N: usize = DEFAULT_BUFFER_BYTES>(
 
 impl<SPI, RST, D> Tcan455x<SPI, RST, D> {
     /// `spi` is mode 0, at most 18 MHz. `reset` must be low.
+    ///
+    /// # Panics
+    ///
+    /// If the configuration is not possible, see [`Config::validated`].
     pub fn new(spi: SPI, reset: RST, delay: D, config: Config) -> Self {
         Self(device::Tcan455x::new(
             Blocking(spi),
@@ -117,50 +125,95 @@ macro_rules! device_methods {
             }
 
             /// See [`Tcan455x::set_config`](crate::Tcan455x::set_config).
+            ///
+            /// # Panics
+            ///
+            /// If the configuration is not possible, see [`Config::validated`].
             pub fn set_config(&mut self, config: Config) {
                 self.0.set_config(config);
             }
 
             forward! {
+                "Tcan455x":
+                /// Reset and configure the device, leaving it in standby.
                 pub fn configure(&mut self) -> Result<(), Error<SPI::Error>>;
+                /// Whether the device still holds the configuration.
                 pub fn is_configured(&mut self) -> Result<bool, Error<SPI::Error>>;
+                /// The device ID, such as `TCAN4550`.
                 pub fn device_id(&mut self) -> Result<[u8; 8], Error<SPI::Error>>;
+                /// The mode the device is in.
                 pub fn mode(&mut self) -> Result<Mode, Error<SPI::Error>>;
+                /// Change to standby or normal mode and wait until the device reports it.
                 pub fn set_mode(&mut self, mode: Mode) -> Result<(), Error<SPI::Error>>;
+                /// Put the device in sleep mode.
                 pub fn sleep(&mut self) -> Result<(), Error<SPI::Error>>;
+                /// Whether the device returns its ID.
                 pub fn is_responding(&mut self) -> Result<bool, Error<SPI::Error>>;
+                /// Reset the watchdog timer. The first time starts it.
                 pub fn feed_watchdog(&mut self) -> Result<(), Error<SPI::Error>>;
+                /// Connect internal signals to pins for testing, or stop doing so with `None`.
                 pub fn set_pin_test(&mut self, test: Option<PinTest>) -> Result<(), Error<SPI::Error>>;
+                /// Reset the device through SPI instead of the RST pin.
                 pub fn software_reset(&mut self) -> Result<(), Error<SPI::Error>>;
+                /// The versions of the chip and its CAN core.
                 pub fn revision(&mut self) -> Result<Revision, Error<SPI::Error>>;
+                /// The two scratch pad bytes, which keep their value in sleep mode.
                 pub fn scratch_pad(&mut self) -> Result<u16, Error<SPI::Error>>;
+                /// Write the scratch pad register.
                 pub fn set_scratch_pad(&mut self, value: u16) -> Result<(), Error<SPI::Error>>;
+                /// Test: put a single bit error in the message RAM words written from now on.
                 pub fn force_ecc_error(&mut self, bit: Option<u8>) -> Result<(), Error<SPI::Error>>;
+                /// Whether a single bit error was detected.
                 pub fn ecc_error_detected(&mut self) -> Result<bool, Error<SPI::Error>>;
+                /// Read any register.
                 pub fn read_register(&mut self, address: u16) -> Result<u32, Error<SPI::Error>>;
+                /// Write any register.
                 pub fn write_register(&mut self, address: u16, value: u32) -> Result<(), Error<SPI::Error>>;
+                /// Read and clear the CAN controller's interrupt flags.
                 pub fn take_interrupts(&mut self) -> Result<CanInterrupts, Error<SPI::Error>>;
+                /// Read and clear the device interrupt flags and the SPI errors.
                 pub fn take_device_interrupts(&mut self) -> Result<(DeviceInterrupts, SpiErrors), Error<SPI::Error>>;
+                /// The state of the bus. Reading it resets some of the fields.
                 pub fn protocol_status(&mut self) -> Result<ProtocolStatus, Error<SPI::Error>>;
+                /// The error counters.
                 pub fn error_counters(&mut self) -> Result<ErrorCounters, Error<SPI::Error>>;
+                /// The last frame that matched a high priority filter.
                 pub fn high_priority_status(&mut self) -> Result<HighPriorityStatus, Error<SPI::Error>>;
+                /// How many of the debug messages A, B and C have been received, in this order.
                 pub fn debug_messages(&mut self) -> Result<u8, Error<SPI::Error>>;
+                /// The level at the CAN controller's receive input.
                 pub fn is_bus_recessive(&mut self) -> Result<bool, Error<SPI::Error>>;
+                /// The counter that timestamps frames.
                 pub fn timestamp(&mut self) -> Result<u16, Error<SPI::Error>>;
+                /// Set the timestamp counter to 0.
                 pub fn reset_timestamp(&mut self) -> Result<(), Error<SPI::Error>>;
+                /// What is left of the timeout period.
                 pub fn timeout_counter(&mut self) -> Result<u16, Error<SPI::Error>>;
+                /// Restart a continuous timeout.
                 pub fn restart_timeout(&mut self) -> Result<(), Error<SPI::Error>>;
+                /// Read the oldest frame in an RX FIFO, or the frame in an RX buffer.
                 pub fn receive(&mut self, source: RxSource) -> Result<Option<RxFrame>, Error<SPI::Error>>;
+                /// Read every frame in an RX FIFO, oldest first, or the frame in an RX buffer.
                 pub fn receive_all(&mut self, source: RxSource, on_frame: &mut impl FnMut(&RxFrame)) -> Result<usize, Error<SPI::Error>>;
+                /// The RX buffers with a new frame, one bit per buffer.
                 pub fn new_rx_buffers(&mut self) -> Result<u64, Error<SPI::Error>>;
+                /// The fill state of an RX FIFO.
                 pub fn rx_fifo_status(&mut self, source: RxSource) -> Result<FifoStatus, Error<SPI::Error>>;
+                /// Read the oldest TX event.
                 pub fn take_tx_event(&mut self) -> Result<Option<TxEvent>, Error<SPI::Error>>;
+                /// Read every TX event, oldest first.
                 pub fn take_tx_events(&mut self, on_event: &mut impl FnMut(TxEvent)) -> Result<usize, Error<SPI::Error>>;
+                /// Send a frame from the given TX buffer.
                 pub fn transmit(&mut self, buffer: u8, frame: &TxFrame) -> Result<(), Error<SPI::Error>>;
+                /// Send a frame from the next free shared TX buffer.
                 pub fn queue(&mut self, frame: &TxFrame) -> Result<u8, Error<SPI::Error>>;
+                /// Send as many of these frames as there are free shared TX buffers.
                 pub fn queue_all(&mut self, frames: &[TxFrame]) -> Result<usize, Error<SPI::Error>>;
+                /// What became of the last frame in a TX buffer.
                 pub fn tx_status(&mut self, buffer: u8) -> Result<TxStatus, Error<SPI::Error>>;
+                /// Request the cancellation of the frame in a TX buffer.
                 pub fn cancel(&mut self, buffer: u8) -> Result<(), Error<SPI::Error>>;
+                /// Drop every frame that has not been sent yet.
                 pub fn cancel_transmissions(&mut self) -> Result<bool, Error<SPI::Error>>;
             }
         }
@@ -176,6 +229,7 @@ where
     D: DelayNs,
 {
     forward! {
+        "Tcan455x":
         pub(crate) fn leave_restricted_operation(&mut self) -> Result<bool, Error<SPI::Error>>;
     }
 }
@@ -219,14 +273,24 @@ where
     }
 
     forward! {
+        "Controller":
+        /// Allow the device into normal mode, or take it back to standby.
         pub fn set_bus_wanted(&mut self, wanted: bool);
+        /// Put the device in sleep mode.
         pub fn sleep(&mut self) -> bool;
+        /// End sleep mode by resetting and configuring the device.
         pub fn wake(&mut self);
+        /// Change the configuration. Panics if it is not possible, see [`Config::validated`].
         pub fn reconfigure(&mut self, config: Config) -> bool;
+        /// Reset the watchdog timer. The first time starts it.
         pub fn feed_watchdog(&mut self);
+        /// Send a frame from the given TX buffer.
         pub fn transmit(&mut self, buffer: u8, frame: &TxFrame) -> Result<(), SendError>;
+        /// Send a frame from the next free shared TX buffer.
         pub fn queue(&mut self, frame: &TxFrame) -> Result<u8, SendError>;
+        /// Send as many of these frames as there are free shared TX buffers.
         pub fn queue_all(&mut self, frames: &[TxFrame]) -> Result<usize, SendError>;
+        /// Do everything that is due. Call this in a loop.
         pub fn service(&mut self, now_ms: u64, interrupt_asserted: &mut impl FnMut() -> bool, on_event: &mut impl FnMut(Event<'_>)) -> bool;
     }
 }

@@ -8,7 +8,7 @@ name         = "tcan455x"
 readme       = "README.md"
 repository   = "https://github.com/philp-avi/tcan455x"
 rust-version = "1.88"
-version      = "0.1.2"
+version      = "0.1.3"
 autoexamples = false
 exclude      = ["/.gitattributes", "/.github", "/esp32s3"]
 

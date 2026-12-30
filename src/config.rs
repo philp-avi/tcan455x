@@ -29,6 +29,27 @@ impl Clock {
 
 /// The timing of a bit, in time quanta of `prescaler` clock periods. A bit is `1 + before_sample + after_sample`
 /// quanta long.
+///
+/// [`nominal`](Self::nominal) and [`data`](Self::data) calculate it. [`Config::validated`] checks these limits:
+///
+/// | Field | Nominal | Data |
+/// |---|---|---|
+/// | `prescaler` | 1 to 512 | 1 to 32 |
+/// | `before_sample` | 2 to 256 | 1 to 32 |
+/// | `after_sample` | 2 to 128 | 1 to 16 |
+/// | `jump_width` | 1 to `after_sample` | 1 to `after_sample` |
+///
+/// ```
+/// use tcan455x::config::{BitTiming, Clock};
+///
+/// // 500 kbps with the sample point at 80%
+/// let timing = BitTiming::nominal(Clock::Mhz40, 500_000, 800).unwrap();
+/// assert_eq!((timing.prescaler, timing.before_sample, timing.after_sample), (1, 63, 16));
+/// assert_eq!(timing.bit_rate(Clock::Mhz40), 500_000);
+///
+/// // 40 MHz is not a multiple of this
+/// assert!(BitTiming::nominal(Clock::Mhz40, 33_333, 800).is_none());
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct BitTiming {
@@ -73,7 +94,12 @@ const DATA_LIMITS: TimingLimits = TimingLimits {
 
 impl BitTiming {
     /// Timing for the arbitration phase and classic CAN. The sample point is in tenths of a percent, for example
-    /// 800. `None` if the clock cannot produce exactly this bit rate.
+    /// 800, and is rounded to a whole number of quanta.
+    ///
+    /// `None` if:
+    /// - the bit rate is 0 or above 1 Mbps,
+    /// - the clock cannot produce exactly this bit rate,
+    /// - the sample point is 1000 or more, or needs a segment outside the limits of [`BitTiming`].
     pub const fn nominal(clock: Clock, bit_rate: u32, sample_point: u32) -> Option<Self> {
         if bit_rate > MAX_NOMINAL_BIT_RATE {
             return None;
@@ -81,7 +107,7 @@ impl BitTiming {
         Self::calculate(clock, bit_rate, sample_point, &NOMINAL_LIMITS)
     }
 
-    /// Timing for the data phase of CAN FD frames. See [`nominal`](Self::nominal).
+    /// Timing for the data phase of CAN FD frames. As [`nominal`](Self::nominal), but up to 8 Mbps.
     pub const fn data(clock: Clock, bit_rate: u32, sample_point: u32) -> Option<Self> {
         Self::calculate(clock, bit_rate, sample_point, &DATA_LIMITS)
     }
@@ -124,6 +150,10 @@ impl BitTiming {
     }
 
     /// The bit rate in bits per second, rounded down.
+    ///
+    /// # Panics
+    ///
+    /// If the prescaler is 0.
     pub const fn bit_rate(&self, clock: Clock) -> u32 {
         clock.hz() / (self.prescaler as u32 * (1 + self.before_sample + self.after_sample) as u32)
     }
@@ -152,7 +182,8 @@ impl BitTiming {
 pub struct DelayCompensation {
     /// Distance from the measured delay to the second sample point, in clock periods, at most 127.
     pub offset: u8,
-    /// Ignore edges that would put the second sample point earlier than this. Active if larger than the offset.
+    /// Ignore edges that would put the second sample point earlier than this. Active if larger than the offset. At most
+    /// 127.
     pub filter_window: u8,
 }
 
@@ -279,7 +310,7 @@ pub struct RxFifo {
     pub elements: u8,
     /// Longer frames are truncated.
     pub data_size: DataSize,
-    /// The fill level that raises an interrupt, or 0 for an interrupt per frame.
+    /// The fill level that raises an interrupt, or 0 for an interrupt per frame. At most `elements`.
     ///
     /// This saves processor time by reading several frames at once. Use it with a [`Timeout`] on the same FIFO, or
     /// fewer frames than this may wait indefinitely. Leave enough room for what arrives until they are read.
@@ -384,7 +415,8 @@ impl TxBuffers {
 pub struct TxEvents {
     /// At most 32, or 0 to not use it.
     pub elements: u8,
-    /// The fill level that raises an interrupt, or 0 for an interrupt per event. See [`RxFifo::watermark`].
+    /// The fill level that raises an interrupt, or 0 for an interrupt per event. At most `elements`. See
+    /// [`RxFifo::watermark`].
     pub watermark: u8,
 }
 
@@ -423,11 +455,11 @@ pub struct Timeout {
 pub enum TimeoutSource {
     /// Runs until [`Tcan455x::restart_timeout`](crate::Tcan455x::restart_timeout).
     Continuous = 0,
-    /// Runs while the FIFO is not empty, as do the others.
+    /// Runs while the TX event FIFO is not empty.
     TxEvents = 1,
-    /// As [`TxEvents`](Self::TxEvents), for RX FIFO 0.
+    /// Runs while RX FIFO 0 is not empty.
     RxFifo0 = 2,
-    /// As [`TxEvents`](Self::TxEvents), for RX FIFO 1.
+    /// Runs while RX FIFO 1 is not empty.
     RxFifo1 = 3,
 }
 
@@ -492,7 +524,7 @@ pub enum Gpio1 {
     CanLine1,
     /// Output: undervoltage or thermal shutdown.
     VoltageOrTemperature,
-    /// Either edge resets the watchdog.
+    /// Either edge resets the watchdog. Not on the TCAN4551, where configuring then fails.
     WatchdogInput,
 }
 
@@ -530,6 +562,21 @@ pub struct Pins {
 }
 
 /// The device configuration. Start from [`Config::DEFAULT`] and check it with [`validated`](Self::validated).
+///
+/// ```
+/// use tcan455x::{
+///     Config,
+///     config::{DataSize, RxFifo},
+/// };
+///
+/// // In a `const`, a configuration that is not possible is a compile error
+/// const CONFIG: Config = Config {
+///     rx_fifo0: RxFifo::new(16, DataSize::Bytes64),
+///     ..Config::DEFAULT
+/// }
+/// .with_bit_rates(250_000, Some(1_000_000))
+/// .validated();
+/// ```
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Config {
@@ -589,14 +636,15 @@ pub struct Config {
     pub interrupts: CanInterrupts,
     /// The CAN controller interrupts to signal on line 1 instead of line 0. nINT reflects both.
     pub line1_interrupts: CanInterrupts,
-    /// Device interrupts, besides the ones for faults that the driver needs.
+    /// Device interrupts, besides the ones for faults that the driver needs. Only those in
+    /// [`DeviceInterrupts::MASKABLE`] can be chosen, and others are ignored.
     pub device_interrupts: DeviceInterrupts,
     /// SPI errors to ignore.
     pub masked_spi_errors: SpiErrors,
 
     /// The functions of the pins.
     pub pins: Pins,
-    /// The watchdog, or `None` for off.
+    /// The watchdog, or `None` for off. The TCAN4551 has none, and configuring it then fails.
     pub watchdog: Option<Watchdog>,
     /// Go back to sleep if a wake-up is not handled within about 4 minutes. After power-on this is always so.
     pub wake_timeout: bool,
@@ -676,8 +724,10 @@ impl Config {
     /// CAN FD frames. `None` is for classic CAN only. The sample points are at 80%, as far as the clock allows it. For
     /// others, set [`timing`](Self::timing) and [`fd`](Self::fd).
     ///
-    /// Panics if the [`clock`](Self::clock) cannot produce exactly these bit rates. Use it in a `const` to check at
-    /// compile time.
+    /// # Panics
+    ///
+    /// If the [`clock`](Self::clock) cannot produce exactly these bit rates, or if they are above 1 and 8 Mbps. Use it in
+    /// a `const` to check at compile time.
     pub const fn with_bit_rates(mut self, nominal: u32, data: Option<u32>) -> Self {
         self.timing = BitTiming::nominal(self.clock, nominal, 800)
             .expect("the clock cannot produce the nominal bit rate");
@@ -691,7 +741,16 @@ impl Config {
         self
     }
 
-    /// Panics if the configuration is not possible. Use it in a `const` to check at compile time.
+    /// Check the configuration, and return it unchanged. Use it in a `const` to check at compile time.
+    ///
+    /// # Panics
+    ///
+    /// If the configuration is not possible:
+    /// - A value is outside the limits that its documentation gives.
+    /// - The FIFOs, buffers and filters together do not fit in the 2 KB message RAM.
+    /// - Frames would be stored in a FIFO or RX buffer that does not exist. This includes the ones that match no filter.
+    /// - Delay compensation is used with a data prescaler above 2.
+    /// - [`WatchdogAction::PulseGpo2`] is used without [`Gpo2::WatchdogOutput`].
     pub const fn validated(self) -> Self {
         assert!(
             self.timing.is_within(&NOMINAL_LIMITS)

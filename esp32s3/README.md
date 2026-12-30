@@ -5,7 +5,7 @@ These programs run the driver with a real TCAN4550. They are not part of the pub
 | Program | What it does |
 |---|---|
 | `can_test` | Tests every feature of the driver. Ends with a line that starts with `test result` |
-| `can_bench` | Measures the speed and the processor load, see the [results](../README.md#performance-on-an-esp32-s3) |
+| `can_bench` | Measures the speed and the processor load, see the [results](../BENCHMARKS.md) |
 | `can_echo` | [`examples/esp32s3.rs`](../examples/esp32s3.rs): sends every received frame back with the next higher ID |
 
 `can_test` and `can_bench` send nothing on the CAN bus, unless `can_test` is built with `CAN_TEST_BUS=1`. That adds

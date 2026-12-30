@@ -1,3 +1,12 @@
+//! Driver for the Texas Instruments TCAN455x SPI to CAN FD controllers. Start with:
+//!
+//! - [`Controller`]: keeps the device configured and on the bus, for most applications.
+//! - [`split`]: a [`Sender`] and a [`Receiver`] for different tasks, served by a [`Runner`].
+//! - [`Tcan455x`]: the register-level driver.
+//! - [`blocking`]: the same without async.
+//! - [`Config`]: all settings, with their types in [`config`] and the ID filters in [`filter`].
+//! - [`TxFrame`] and [`RxFrame`]: the frames, and [`Event`]: what else happens.
+//!
 #![doc = include_str!("../README.md")]
 #![no_std]
 #![warn(missing_docs)]

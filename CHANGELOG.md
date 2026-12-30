@@ -3,6 +3,23 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-30
+
+### Changed
+
+- `Controller::is_on_bus` is false during bus-off, as `Sender::is_on_bus` already was. `transmit`, `queue` and
+  `queue_all` of `Controller` then return `SendError::OffBus`. They used to accept frames that the recovery dropped.
+- After `Tcan455x::set_config`, sending, receiving and reading TX events fail with the new `Error::NotConfigured` until
+  `configure` has succeeded, and `is_configured` returns false. They used to access the wrong part of the message RAM.
+
+### Documentation
+
+- Panics, errors, limits and side effects of the public functions.
+- Examples for the main types, and an overview of them on the front page.
+- The methods of the `blocking` module have a summary and a link to the async version.
+- `Action::HighPriority` leaves storing the frame to the filters after it.
+- The measurements have moved from the README to `BENCHMARKS.md`.
+
 ## [0.1.2] - 2026-12-26
 
 - Documentation: the supported devices are the TCAN4550 and the TCAN4551. The TCAN4552 and TCAN4553 are no longer listed.
@@ -23,6 +40,7 @@ The first version, for the TCAN455x. Tested with the TCAN4550 only.
 - The traits of `embedded-can`.
 - Logging with `log` or `defmt`.
 
+[0.1.3]: https://github.com/philp-avi/tcan455x/releases/tag/v0.1.3
 [0.1.2]: https://github.com/philp-avi/tcan455x/releases/tag/v0.1.2
 [0.1.1]: https://github.com/philp-avi/tcan455x/releases/tag/v0.1.1
 [0.1.0]: https://github.com/philp-avi/tcan455x/releases/tag/v0.1.0

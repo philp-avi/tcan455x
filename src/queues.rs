@@ -151,7 +151,7 @@ impl<M: RawMutex, const TX: usize> Sender<'_, M, TX> {
         self.queue.try_send(frame).map_err(|_| TrySendError::Full)
     }
 
-    /// Whether frames can be sent.
+    /// Whether frames can be sent, see [`Controller::is_on_bus`].
     pub fn is_on_bus(&self) -> bool {
         self.can_send.load(Ordering::Acquire)
     }
@@ -204,8 +204,39 @@ pub struct Runner<
 /// that serves them.
 ///
 /// `interrupt` is nINT, `timer` is for waiting between the periodic checks, and `now_ms` returns the milliseconds since
-/// power on. This configures the interrupts for sent frames such that the TX buffers are refilled when half are empty,
-/// unless [`Config::interrupts`](crate::Config) has [`CanInterrupts::TX_COMPLETE`].
+/// power on. The device is configured when the runner runs. This sets up the interrupts for sent frames such that the TX
+/// buffers are refilled when half are empty, unless [`Config::interrupts`] has [`CanInterrupts::TX_COMPLETE`].
+///
+/// ```
+/// use core::convert::Infallible;
+///
+/// use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+/// use embedded_hal::digital::{InputPin, OutputPin};
+/// use embedded_hal_async::{delay::DelayNs, digital::Wait, spi::SpiDevice};
+/// use tcan455x::{Queues, Tcan455x, TxFrame, split};
+///
+/// /// Sends every received frame back.
+/// async fn echo(
+///     device: Tcan455x<impl SpiDevice, impl OutputPin<Error = Infallible>, impl DelayNs>,
+///     interrupt: impl InputPin<Error = Infallible> + Wait,
+///     timer: impl DelayNs,
+///     now_ms: impl FnMut() -> u64,
+/// ) {
+///     // 8 frames to send and 32 received ones
+///     let mut queues = Queues::<NoopRawMutex, 8, 32>::new();
+///     let (mut runner, sender, mut receiver) = split(device, &mut queues, interrupt, timer, now_ms);
+///     runner.controller().set_bus_wanted(true).await;
+///
+///     let echo = async {
+///         loop {
+///             let frame = receiver.receive().await;
+///             // Fails if the device is not on the bus
+///             let _ = sender.send(TxFrame::from(&frame)).await;
+///         }
+///     };
+///     runner.run_until(echo, &mut |event| log::info!("{event:?}")).await
+/// }
+/// ```
 #[allow(clippy::type_complexity)]
 pub fn split<SPI, RST, D, INT, T, C, M, const TX: usize, const RX: usize, const N: usize>(
     mut device: Tcan455x<SPI, RST, D, N>,
@@ -273,6 +304,9 @@ where
     }
 
     /// Run forever. `on_event` gets everything except for the received frames.
+    ///
+    /// Dropping the future may lose the frames that it is just handing over. To stop without that, use
+    /// [`run_until`](Self::run_until).
     pub async fn run(&mut self, on_event: &mut impl FnMut(Event<'_>)) -> Infallible {
         self.run_until(pending(), on_event).await
     }
@@ -340,7 +374,7 @@ where
                 controller.room = usize::MAX;
                 controller.one_round = false;
 
-                let can_send = controller.can_send();
+                let can_send = controller.is_on_bus();
                 let could_send = queues.can_send.swap(can_send, Ordering::AcqRel);
                 if can_send && !could_send {
                     queues.waiting.lock(|waiting| waiting.borrow_mut().wake());

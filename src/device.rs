@@ -70,12 +70,14 @@ pub enum Error<E> {
     /// The SPI driver failed.
     Spi(E),
     /// The device ID is wrong: the device is unpowered (no 12 V, for example when running from USB) or not
-    /// connected.
+    /// connected. Contains the ID that was read.
     NotResponding([u8; 8]),
-    /// A register did not read back as written.
+    /// A register did not read back as written. Contains its address.
     Verify(u16),
     /// The device did not enter the requested mode, for example during a thermal shutdown.
     ModeRefused,
+    /// [`Tcan455x::set_config`] changed the configuration, and [`Tcan455x::configure`] has not applied it yet.
+    NotConfigured,
     /// A FIFO's status or configuration makes no sense, a sign of a faulty SPI link or lost configuration.
     BadFifoStatus,
     /// The TX buffer's previous frame has not been sent.
@@ -98,6 +100,7 @@ impl<E: fmt::Debug> fmt::Display for Error<E> {
                 write!(f, "register {address:#06X} did not read back as written")
             }
             Self::ModeRefused => f.write_str("the device did not enter the requested mode"),
+            Self::NotConfigured => f.write_str("the new configuration has not been applied"),
             Self::BadFifoStatus => f.write_str("the status of a FIFO makes no sense"),
             Self::TxPending => f.write_str("the TX buffer is in use"),
             Self::TxFull => f.write_str("all shared TX buffers are in use"),
@@ -158,6 +161,7 @@ struct Unreleased {
 /// - [`receive_all`](Self::receive_all), [`take_tx_events`](Self::take_tx_events), [`take_interrupts`](
 ///   Self::take_interrupts) and [`take_device_interrupts`](Self::take_device_interrupts) lose nothing: what they did
 ///   not report is reported by the next call.
+/// - A frame in an RX buffer, or in a FIFO with a single element, may be reported again by the next call.
 /// - After an interrupted [`configure`](Self::configure), call it again.
 pub struct Tcan455x<SPI, RST, D, const N: usize = DEFAULT_BUFFER_BYTES> {
     spi: SPI,
@@ -165,6 +169,8 @@ pub struct Tcan455x<SPI, RST, D, const N: usize = DEFAULT_BUFFER_BYTES> {
     reset: RST,
     delay: D,
     config: Config,
+    /// The device does not have `config` yet, so its message RAM may be laid out differently.
+    config_changed: bool,
     /// Raise the interrupt for a completed transmission when the shared TX buffers need a refill. Takes effect with
     /// [`configure`](Self::configure).
     pub(crate) refill_interrupts: bool,
@@ -181,13 +187,19 @@ pub struct Tcan455x<SPI, RST, D, const N: usize = DEFAULT_BUFFER_BYTES> {
 }
 
 impl<SPI, RST, D> Tcan455x<SPI, RST, D> {
-    /// `spi` is mode 0, at most 18 MHz. `reset` must be low.
+    /// `spi` is mode 0, at most 18 MHz. `reset` must be low. This does not access the device yet, see
+    /// [`configure`](Self::configure).
+    ///
+    /// # Panics
+    ///
+    /// If the configuration is not possible, see [`Config::validated`].
     pub fn new(spi: SPI, reset: RST, delay: D, config: Config) -> Self {
         Self {
             spi,
             reset,
             delay,
             config: config.validated(),
+            config_changed: false,
             refill_interrupts: false,
             buffer: [0; DEFAULT_BUFFER_BYTES],
             transferring: false,
@@ -201,6 +213,8 @@ impl<SPI, RST, D> Tcan455x<SPI, RST, D> {
 impl<SPI, RST, D, const N: usize> Tcan455x<SPI, RST, D, N> {
     /// Change the size of the transfer buffer, from 76 bytes to 1028. It limits how many frames are transferred in
     /// one transaction: with 64 data bytes, 4 bytes plus 72 for each. The largest useful size is then 1012.
+    ///
+    /// The size must be a multiple of 4. One that is not possible is a compile error.
     pub fn with_buffer<const M: usize>(self) -> Tcan455x<SPI, RST, D, M> {
         const {
             assert!(M >= HEADER_BYTES + LARGEST_ELEMENT_BYTES && M <= MAX_BUFFER_BYTES);
@@ -211,6 +225,7 @@ impl<SPI, RST, D, const N: usize> Tcan455x<SPI, RST, D, N> {
             reset: self.reset,
             delay: self.delay,
             config: self.config,
+            config_changed: self.config_changed,
             refill_interrupts: self.refill_interrupts,
             buffer: [0; M],
             transferring: self.transferring,
@@ -229,6 +244,11 @@ where
 {
     /// Reset and configure the device. It is left in standby: the transceiver is off, so it neither transmits
     /// nor acknowledges anything until [`set_mode`](Self::set_mode) selects normal mode.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotResponding`] if the device is unpowered or not connected.
+    /// - [`Error::Verify`] if it did not accept a setting.
     pub async fn configure(&mut self) -> Result<(), Error<SPI::Error>> {
         self.unreleased = [None; 3];
         self.can_flags = 0;
@@ -316,7 +336,9 @@ where
         }
 
         self.write(regs::IR, 0xFFFF_FFFF).await?;
-        self.clear_device_interrupts(0xFFFF_FFFF).await
+        self.clear_device_interrupts(0xFFFF_FFFF).await?;
+        self.config_changed = false;
+        Ok(())
     }
 
     /// The settings that are only writable while CCCR.CCE and CCCR.INIT are set.
@@ -372,9 +394,10 @@ where
     }
 
     /// Whether the device still holds the configuration. The bit timing register returns to its reset value
-    /// on a power-on reset, sleep or a VIO undervoltage (DS 8.4.3, 8.4.6.7.2).
+    /// on a power-on reset, sleep or a VIO undervoltage (DS 8.4.3, 8.4.6.7.2). It does not hold a new one from
+    /// [`set_config`](Self::set_config) until [`configure`](Self::configure) has applied it.
     pub async fn is_configured(&mut self) -> Result<bool, Error<SPI::Error>> {
-        Ok(self.read(regs::NBTP).await? == self.config.nbtp())
+        Ok(self.read(regs::NBTP).await? == self.config.nbtp() && !self.config_changed)
     }
 
     /// The device ID, such as `TCAN4550`. That of every variant starts with `TCAN45`.
@@ -396,6 +419,10 @@ where
 
     /// Change to standby or normal mode and wait until the device reports it. For sleep mode this is
     /// [`sleep`](Self::sleep).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ModeRefused`] if the device does not get there within about 2 ms.
     pub async fn set_mode(&mut self, mode: Mode) -> Result<(), Error<SPI::Error>> {
         let bits = match mode {
             Mode::Sleep => return self.sleep().await,
@@ -419,6 +446,10 @@ where
     ///
     /// This resets and configures the device first. Otherwise, if it has been in normal mode since the last reset, it
     /// keeps its registers and SPI on in sleep mode, unlike what DS 8.4.3 describes.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`configure`](Self::configure), and [`Error::ModeRefused`] if the device still answers afterwards.
     pub async fn sleep(&mut self) -> Result<(), Error<SPI::Error>> {
         self.cancel_transmissions().await?;
         let scratch_pad = self.scratch_pad().await?;
@@ -482,9 +513,26 @@ where
         &self.config
     }
 
-    /// Change the configuration. It takes effect at the next [`configure`](Self::configure).
+    /// Change the configuration. Call [`configure`](Self::configure) next, which applies it to the device.
+    ///
+    /// Until that succeeds, sending, receiving and reading TX events fail with [`Error::NotConfigured`], as the message
+    /// RAM is still laid out for the old configuration.
+    ///
+    /// # Panics
+    ///
+    /// If the configuration is not possible, see [`Config::validated`].
     pub fn set_config(&mut self, config: Config) {
         self.config = config.validated();
+        self.config_changed = true;
+    }
+
+    /// Before using the message RAM, or the size of anything in it.
+    fn check_configured(&self) -> Result<(), Error<SPI::Error>> {
+        if self.config_changed {
+            Err(Error::NotConfigured)
+        } else {
+            Ok(())
+        }
     }
 
     /// The versions of the chip and its CAN core.
@@ -504,7 +552,7 @@ where
     }
 
     /// Test: put a single bit error in the message RAM words written from now on, in bit 0 to 38 of the data and its
-    /// ECC. `None` stops it.
+    /// ECC. A higher number is taken as 38. `None` stops it.
     pub async fn force_ecc_error(&mut self, bit: Option<u8>) -> Result<(), Error<SPI::Error>> {
         let value = match bit {
             Some(bit) => u32::from(bit.min(38)) << regs::ECC_TEST_BIT_SHIFT | regs::ECC_TEST_FORCE,
@@ -607,12 +655,12 @@ where
         Ok(self.read(regs::TEST).await? & regs::TEST_RX != 0)
     }
 
-    /// The counter that timestamps frames.
+    /// The counter that timestamps frames, see [`Config::timestamps`].
     pub async fn timestamp(&mut self) -> Result<u16, Error<SPI::Error>> {
         Ok(self.read(regs::TSCV).await? as u16)
     }
 
-    /// Set the timestamp counter to 0.
+    /// Set the timestamp counter to 0. Does nothing if [`Config::timestamps`] is [`Timestamps::Off`].
     pub async fn reset_timestamp(&mut self) -> Result<(), Error<SPI::Error>> {
         match self.config.timestamps {
             Timestamps::Off => Ok(()),
@@ -630,7 +678,8 @@ where
         Ok(self.read(regs::TOCV).await? as u16)
     }
 
-    /// Restart a [`TimeoutSource::Continuous`] timeout. The others are controlled by their FIFO.
+    /// Restart a [`TimeoutSource::Continuous`] timeout. Does nothing without a timeout or with another source, as those
+    /// are controlled by their FIFO.
     pub async fn restart_timeout(&mut self) -> Result<(), Error<SPI::Error>> {
         match self.config.timeout {
             Some(timeout) if timeout.source == TimeoutSource::Continuous => {
@@ -680,6 +729,11 @@ where
     ///
     /// The frame may be lost if the future is dropped before it completes. [`receive_all`](Self::receive_all) does not
     /// have this problem, and is faster if there may be several frames.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidBuffer`] if the FIFO or buffer is not configured.
+    /// - [`Error::BadFifoStatus`] if the device probably lost its configuration.
     pub async fn receive(
         &mut self,
         source: RxSource,
@@ -699,6 +753,13 @@ where
     /// If the FIFO has a watermark, this also reads what arrives in the meantime, as only an empty FIFO is certain to
     /// raise the next interrupt. If it returns at least twice the number of elements, the bus is too fast for that.
     /// Call it again then.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidBuffer`] if the FIFO or buffer is not configured.
+    /// - [`Error::BadFifoStatus`] if the device probably lost its configuration.
+    ///
+    /// Frames may already have been given to `on_frame` when this returns an error.
     pub async fn receive_all(
         &mut self,
         source: RxSource,
@@ -716,6 +777,7 @@ where
         source: RxSource,
         on_frame: &mut impl FnMut(&RxFrame),
     ) -> Result<usize, Error<SPI::Error>> {
+        self.check_configured()?;
         let layout = self.config.layout();
         let fifo = match source {
             RxSource::Buffer(index) => return self.receive_buffer(index, on_frame).await,
@@ -876,6 +938,10 @@ where
     }
 
     /// The fill state of an RX FIFO.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidBuffer`] for an [`RxSource::Buffer`]. See [`new_rx_buffers`](Self::new_rx_buffers) for those.
     pub async fn rx_fifo_status(
         &mut self,
         source: RxSource,
@@ -890,6 +956,10 @@ where
 
     /// Read the oldest TX event, or `None` if there is none. As with [`receive`](Self::receive), it may be lost if the
     /// future is dropped.
+    ///
+    /// # Errors
+    ///
+    /// As [`take_tx_events`](Self::take_tx_events).
     pub async fn take_tx_event(&mut self) -> Result<Option<TxEvent>, Error<SPI::Error>> {
         let mut event = None;
         self.take_tx_events_up_to(1, &mut |next| event = Some(next))
@@ -898,6 +968,16 @@ where
     }
 
     /// Read every TX event there is at the time of the call, oldest first. Returns how many there were.
+    ///
+    /// If the FIFO has a watermark, this also reads what is stored in the meantime, as
+    /// [`receive_all`](Self::receive_all) does.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidBuffer`] if [`Config::tx_events`] has no elements.
+    /// - [`Error::BadFifoStatus`] if the device probably lost its configuration.
+    ///
+    /// Events may already have been given to `on_event` when this returns an error.
     pub async fn take_tx_events(
         &mut self,
         on_event: &mut impl FnMut(TxEvent),
@@ -910,6 +990,7 @@ where
         limit: usize,
         on_event: &mut impl FnMut(TxEvent),
     ) -> Result<usize, Error<SPI::Error>> {
+        self.check_configured()?;
         let fifo = Fifo {
             number: 2,
             elements: self.config.tx_events.elements,
@@ -922,8 +1003,16 @@ where
         self.drain_fifo(&fifo, limit, true, on_element).await
     }
 
-    /// Send a frame from a dedicated TX buffer, or from a shared one if those are sent by priority.
+    /// Send a frame from a dedicated TX buffer, or from a shared one if those are sent by priority. This does not wait
+    /// until it is sent, see [`tx_status`](Self::tx_status).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidBuffer`] if there is no such buffer, or if it is a shared one with [`TxOrder::Fifo`].
+    /// - [`Error::InvalidFrame`] if the configuration does not [allow](Config::allows) the frame.
+    /// - [`Error::TxPending`] if the buffer's previous frame has not been sent.
     pub async fn transmit(&mut self, buffer: u8, frame: &TxFrame) -> Result<(), Error<SPI::Error>> {
+        self.check_configured()?;
         let buffers = self.config.tx_buffers;
         let usable = match buffers.order {
             TxOrder::Fifo => buffers.dedicated,
@@ -940,7 +1029,15 @@ where
         Ok(())
     }
 
-    /// Send a frame from the next free shared TX buffer. Returns the buffer's index.
+    /// Send a frame from the next free shared TX buffer. Returns the buffer's index, without waiting until the frame is
+    /// sent.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidBuffer`] if there are no shared buffers.
+    /// - [`Error::InvalidFrame`] if the configuration does not [allow](Config::allows) the frame.
+    /// - [`Error::TxFull`] if all shared buffers are in use.
+    /// - [`Error::BadFifoStatus`] if the device probably lost its configuration.
     pub async fn queue(&mut self, frame: &TxFrame) -> Result<u8, Error<SPI::Error>> {
         self.check_shared_buffers(core::slice::from_ref(frame))?;
         let (buffer, _) = self.next_buffer().await?.ok_or(Error::TxFull)?;
@@ -954,6 +1051,15 @@ where
     /// This takes fewer transactions than queueing them one by one: the frames are written together as far as the
     /// transfer buffer allows, and requested with one write (DS 8.6.4.43). With [`TxOrder::Fifo`] they are sent in this
     /// order.
+    ///
+    /// If all buffers are in use, this returns 0 and not [`Error::TxFull`].
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidBuffer`] if there are no shared buffers.
+    /// - [`Error::InvalidFrame`] if the configuration does not [allow](Config::allows) one of the frames. None is sent
+    ///   then.
+    /// - [`Error::BadFifoStatus`] if the device probably lost its configuration.
     pub async fn queue_all(&mut self, frames: &[TxFrame]) -> Result<usize, Error<SPI::Error>> {
         self.check_shared_buffers(frames)?;
         if frames.is_empty() {
@@ -1005,6 +1111,7 @@ where
 
     /// The next free shared TX buffer and, for a FIFO, the number of free ones. `None` if there is none.
     async fn next_buffer(&mut self) -> Result<Option<(u8, u8)>, Error<SPI::Error>> {
+        self.check_configured()?;
         let buffers = self.config.tx_buffers;
         let status = self.read(regs::TXFQS).await?;
         if status & regs::TXFQS_FULL != 0 {
@@ -1083,6 +1190,10 @@ where
     }
 
     /// What became of the last frame in a TX buffer.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidBuffer`] if there is no such buffer.
     pub async fn tx_status(&mut self, buffer: u8) -> Result<TxStatus, Error<SPI::Error>> {
         if buffer >= self.config.tx_buffers.count() {
             return Err(Error::InvalidBuffer);
@@ -1101,6 +1212,10 @@ where
 
     /// Request the cancellation of the frame in a TX buffer. If it is being sent, that is completed first:
     /// [`tx_status`](Self::tx_status) tells the result.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidBuffer`] if there is no such buffer.
     pub async fn cancel(&mut self, buffer: u8) -> Result<(), Error<SPI::Error>> {
         if buffer >= self.config.tx_buffers.count() {
             return Err(Error::InvalidBuffer);
@@ -1709,6 +1824,60 @@ mod tests {
         sim.receive(0x708, &[1]);
         sim.set_reg(regs::RXF0C, CONFIG.rxf0c() + 4);
         assert_eq!(tcan.receive(RxSource::Fifo0), Err(Error::BadFifoStatus));
+    }
+
+    #[test]
+    fn new_configuration_is_applied_before_the_message_ram_is_used() {
+        let (sim, mut tcan) = on_bus(CONFIG);
+        // The same bit timing, but everything is somewhere else
+        tcan.set_config(FULL);
+        let frame = classic(STANDARD, &[1]);
+        let error = Error::NotConfigured;
+        for _ in 0..2 {
+            assert!(!tcan.is_configured().unwrap());
+            assert_eq!(tcan.transmit(0, &frame), Err(error));
+            assert_eq!(tcan.queue(&frame), Err(error));
+            assert_eq!(tcan.queue_all(core::slice::from_ref(&frame)), Err(error));
+            for source in [RxSource::Fifo0, RxSource::Fifo1, RxSource::Buffer(0)] {
+                assert_eq!(tcan.receive(source), Err(error));
+            }
+            assert_eq!(tcan.take_tx_event(), Err(error));
+
+            // A failed attempt does not change that
+            sim.set_unpowered(Some(0xFF));
+            assert!(tcan.configure().is_err());
+            sim.set_unpowered(None);
+        }
+        assert!(sim.sent().is_empty());
+
+        tcan.configure().unwrap();
+        tcan.set_mode(Mode::Normal).unwrap();
+        assert!(tcan.is_configured().unwrap());
+        tcan.queue(&frame).unwrap();
+        assert_eq!(sim.sent().len(), 1);
+    }
+
+    /// UG table 11: where it is stored depends on other filters or the default behavior.
+    #[test]
+    fn high_priority_filter_leaves_storing_to_the_others() {
+        const FILTERS: &[StandardFilter] = &[
+            StandardFilter::mask(0x100, 0x700, Action::HighPriority),
+            StandardFilter::exact(0x101, Action::StoreInFifo1),
+            StandardFilter::exact(0x102, Action::Reject),
+        ];
+        let (sim, mut tcan) = on_bus(Config {
+            standard_filters: FILTERS,
+            ..FULL
+        });
+        for (id, fifo0, fifo1) in [(0x100, 1, 0), (0x101, 0, 1), (0x102, 0, 0)] {
+            tcan.take_interrupts().unwrap();
+            sim.receive(id, &[1]);
+            let flags = tcan.take_interrupts().unwrap();
+            assert!(flags.intersects(CanInterrupts::HIGH_PRIORITY));
+            let mut count = |source| tcan.receive_all(source, &mut |_| {}).unwrap();
+            assert_eq!(count(RxSource::Fifo0), fifo0, "{id:#X}");
+            assert_eq!(count(RxSource::Fifo1), fifo1, "{id:#X}");
+        }
     }
 
     #[test]

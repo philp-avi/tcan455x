@@ -145,11 +145,11 @@ flags! {
         RAM_ERROR_UNCORRECTED = 21,
         /// The counter of logged errors overflowed.
         ERROR_LOG_OVERFLOW = 22,
-        /// Set on both entering and leaving the error passive state. The same goes for the next two.
+        /// The error passive state changed: it was entered or left.
         ERROR_PASSIVE = 23,
-        /// The error warning state changed.
+        /// The error warning state changed: it was entered or left.
         ERROR_WARNING = 24,
-        /// The bus-off state changed.
+        /// The bus-off state changed: it was entered or left.
         BUS_OFF = 25,
         /// The message RAM did not answer in time.
         RAM_WATCHDOG = 26,

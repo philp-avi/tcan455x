@@ -69,6 +69,17 @@ impl Id {
 }
 
 /// A frame to send.
+///
+/// ```
+/// use tcan455x::{Id, TxFrame};
+///
+/// let frame = TxFrame::classic(Id::Standard(0x123), &[1, 2, 3]).unwrap();
+/// assert_eq!(frame.data(), [1, 2, 3]);
+///
+/// // CAN FD has no frames of 9 bytes, so this one is sent with 12
+/// let frame = TxFrame::fd(Id::Extended(0x18DA_10F1), &[0xFF; 9], true).unwrap();
+/// assert_eq!(frame.data().len(), 12);
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct TxFrame {
@@ -131,7 +142,8 @@ impl TxFrame {
         })
     }
 
-    /// Have a [`TxEvent`] with this marker stored once the frame has been sent.
+    /// Have a [`TxEvent`] with this marker stored once the frame has been sent. Needs
+    /// [`Config::tx_events`](crate::Config::tx_events), without which sending the frame fails.
     pub fn with_event(mut self, marker: u8) -> Self {
         self.marker = Some(marker);
         self
@@ -258,7 +270,7 @@ pub struct RxFrame {
     pub length: usize,
     /// Index of the matching filter in the list for the frame's ID type, or `None` if it matched none.
     pub filter: Option<u8>,
-    /// The timestamp counter at the start of the frame.
+    /// The timestamp counter at the start of the frame, see [`Config::timestamps`](crate::Config::timestamps).
     pub timestamp: u16,
     data: [u8; FD_MAX_BYTES],
     stored: usize,
@@ -325,7 +337,7 @@ pub struct TxEvent {
     pub length: usize,
     /// The marker that was given to [`TxFrame::with_event`].
     pub marker: u8,
-    /// The timestamp counter at the start of the frame.
+    /// The timestamp counter at the start of the frame, see [`Config::timestamps`](crate::Config::timestamps).
     pub timestamp: u16,
     /// The frame was sent although its cancellation had been requested. Without
     /// [`Config::retransmit`](crate::Config::retransmit) this is always set, as the controller then requests it itself.

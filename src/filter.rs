@@ -1,4 +1,5 @@
-//! Acceptance filters (UG 4.2.3 and 4.2.4). A frame is handled by the first filter that matches it.
+//! Acceptance filters (UG 4.2.3 and 4.2.4). A frame is handled by the first filter that matches it, except that
+//! [`Action::HighPriority`] leaves storing it to the filters after that one.
 
 /// What to do with a matching frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,7 +13,9 @@ pub enum Action {
     StoreInFifo1,
     /// Ignore it.
     Reject,
-    /// Raise the high priority interrupt. Where the frame is stored depends on the other filters.
+    /// Raise the high priority interrupt, without deciding where the frame is stored. That is up to the filters after
+    /// this one or, if none matches, [`Config::unmatched_standard`](crate::Config::unmatched_standard) or
+    /// [`Config::unmatched_extended`](crate::Config::unmatched_extended) (UG table 11).
     HighPriority,
     /// Raise the high priority interrupt and store it in RX FIFO 0.
     HighPriorityInFifo0,
@@ -81,33 +84,58 @@ macro_rules! filter {
             }
 
             /// Match one ID.
+            ///
+            /// # Panics
+            ///
+            /// If the ID is out of range.
             pub const fn exact(id: $id, action: Action) -> Self {
                 Self::mask(id, $max, action)
             }
 
             /// Match two IDs.
+            ///
+            /// # Panics
+            ///
+            /// If an ID is out of range.
             pub const fn either(id1: $id, id2: $id, action: Action) -> Self {
                 Self::new(EITHER, action, id1, id2)
             }
 
             /// Match the IDs from `first` to `last`, both included.
+            ///
+            /// # Panics
+            ///
+            /// If an ID is out of range, or `first` is above `last`.
             pub const fn range(first: $id, last: $id, action: Action) -> Self {
                 assert!(first <= last, "filter range is reversed");
                 Self::new(RANGE, action, first, last)
             }
 
             /// Match the IDs that equal `id` in the bits that are 1 in `mask`.
+            ///
+            /// # Panics
+            ///
+            /// If the ID or the mask is out of range.
             pub const fn mask(id: $id, mask: $id, action: Action) -> Self {
                 Self::new(MASK, action, id, mask)
             }
 
-            /// Store the frames with this ID in an RX buffer, overwriting the previous one.
+            /// Store the frames with this ID in an RX buffer, overwriting the previous one. The buffer has to be one of
+            /// [`Config::rx_buffers`](crate::Config::rx_buffers).
+            ///
+            /// # Panics
+            ///
+            /// If the ID is out of range, or the buffer is above 63.
             pub const fn to_buffer(id: $id, buffer: u8) -> Self {
                 assert!(id <= $max && buffer < 64, "filter ID or buffer out of range");
                 Self { kind: RANGE, action: STORE_IN_BUFFER, id1: id, id2: buffer as $id }
             }
 
             /// Store the frames with this ID in an RX buffer as a debug message.
+            ///
+            /// # Panics
+            ///
+            /// As [`to_buffer`](Self::to_buffer).
             pub const fn to_debug_buffer(id: $id, message: DebugMessage, buffer: u8) -> Self {
                 let mut filter = Self::to_buffer(id, buffer);
                 filter.id2 |= (message as $id) << 9;
@@ -124,6 +152,22 @@ macro_rules! filter {
 filter!(
     /// A filter for frames with an 11-bit ID. The constructors panic if an ID is out of range: use them in a
     /// `const` to check at compile time.
+    ///
+    /// ```
+    /// use tcan455x::{Action, Config, StandardFilter, config::Unmatched};
+    ///
+    /// const CONFIG: Config = Config {
+    ///     standard_filters: &[
+    ///         StandardFilter::exact(0x7DF, Action::StoreInFifo0),
+    ///         // 0x120 to 0x12F
+    ///         StandardFilter::mask(0x120, 0x7F0, Action::StoreInFifo0),
+    ///     ],
+    ///     // Otherwise the other frames are stored too
+    ///     unmatched_standard: Unmatched::Reject,
+    ///     ..Config::DEFAULT
+    /// }
+    /// .validated();
+    /// ```
     StandardFilter,
     u16,
     0x7FF
@@ -149,6 +193,10 @@ impl ExtendedFilter {
     pub(crate) const BYTES: u16 = 8;
 
     /// Same as [`range`](Self::range), but without applying the global mask to the received ID.
+    ///
+    /// # Panics
+    ///
+    /// If an ID is out of range, or `first` is above `last`.
     pub const fn range_unmasked(first: u32, last: u32, action: Action) -> Self {
         assert!(first <= last, "filter range is reversed");
         Self::new(RANGE_UNMASKED, action, first, last)
