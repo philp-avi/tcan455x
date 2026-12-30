@@ -9,7 +9,10 @@ These programs run the driver with a real TCAN4550. They are not part of the pub
 | `can_echo` | [`examples/esp32s3.rs`](../examples/esp32s3.rs): sends every received frame back with the next higher ID |
 
 `can_test` and `can_bench` send nothing on the CAN bus, unless `can_test` is built with `CAN_TEST_BUS=1`. That adds
-three tests which disturb every other node, so disconnect everything from the bus first. `can_echo` does send.
+four tests which disturb every other node, so disconnect everything from the bus first. `can_echo` does send.
+
+`can_test` also lets every SPI transaction fail in turn: while frames arrive, while configuring the device, and while it
+falls asleep and wakes up. It does not test bus-off, an undervoltage, waking up by the bus, or traffic with another node.
 
 ## Running
 

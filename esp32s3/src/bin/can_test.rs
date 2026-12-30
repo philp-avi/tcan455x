@@ -17,10 +17,11 @@ use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select, select3};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_time::{Delay, Duration, Instant, Timer, with_timeout};
-use embedded_hal_async::spi::SpiDevice as _;
+use embedded_hal::spi::{ErrorType, Operation as SpiOperation};
+use embedded_hal_async::spi::SpiDevice;
 use esp_backtrace as _;
 use esp_hal::gpio::{Input, Level, Output};
-use log::{error, info};
+use log::{LevelFilter, error, info};
 use tcan455x::{
     Action, CanInterrupts, Config, Controller, DeviceInterrupts, Error, Event, ExtendedFilter, Id,
     Mode, OffBus, Queues, RxFrame, RxSource, SendError, SpiErrors, StandardFilter, Tcan455x,
@@ -141,6 +142,12 @@ fn standard(id: u16, data: &[u8]) -> TxFrame {
 /// 64 bytes that depend on the number, which is also the ID.
 fn long(number: u32) -> TxFrame {
     TxFrame::fd(Id::Extended(number), &[number as u8; 64], false).unwrap()
+}
+
+/// An empty frame with an event. Its ID is the number, and the marker the lowest byte of that.
+fn short(number: u32) -> TxFrame {
+    let frame = TxFrame::classic(Id::Extended(number), &[]).unwrap();
+    frame.with_event(number as u8)
 }
 
 /// Wait until this many frames have been received, and make sure that there are not more.
@@ -636,6 +643,54 @@ async fn watermark_and_timeout(board: &mut Board) -> TestResult {
     let flags = device.take_interrupts().await?;
     check!(flags.intersects(CanInterrupts::TIMEOUT));
     receive(&mut device, RxSource::Fifo0, 1).await?;
+    Ok(())
+}
+
+/// The other FIFOs whose frames or events the timeout can report.
+async fn timeouts_of_the_other_fifos(board: &mut Board) -> TestResult {
+    for source in [TimeoutSource::RxFifo1, TimeoutSource::TxEvents] {
+        let is_fifo1 = source == TimeoutSource::RxFifo1;
+        let config = Config {
+            rx_fifo0: RxFifo {
+                watermark: 4, // So that a single frame does not raise an interrupt
+                ..BASE.rx_fifo0
+            },
+            rx_fifo1: RxFifo {
+                watermark: 2,
+                ..RxFifo::new(4, DataSize::Bytes64)
+            },
+            tx_events: TxEvents {
+                elements: 4,
+                watermark: 3,
+            },
+            unmatched_extended: if is_fifo1 {
+                Unmatched::StoreInFifo1
+            } else {
+                Unmatched::StoreInFifo0
+            },
+            timeout: Some(Timeout {
+                source,
+                period: 10_000,
+            }),
+            ..BASE
+        };
+        let mut device = on_bus(&mut board.spi, &mut board.reset, config).await?;
+        device.take_interrupts().await?;
+        device.take_device_interrupts().await?;
+        let start = Instant::now();
+        device.queue(&short(5)).await?;
+        let interrupt = with_timeout(Duration::from_millis(50), board.interrupt.wait_for_low());
+        check!(interrupt.await.is_ok());
+        let ms = start.elapsed().as_millis();
+        check!((9..=12).contains(&ms));
+        let flags = device.take_interrupts().await?;
+        check!(flags.intersects(CanInterrupts::TIMEOUT));
+        if is_fifo1 {
+            receive(&mut device, RxSource::Fifo1, 1).await?;
+        }
+        let event = device.take_tx_event().await?;
+        check_eq!(event.map(|event| event.marker), Some(5));
+    }
     Ok(())
 }
 
@@ -1730,6 +1785,427 @@ async fn several_senders(board: &mut Board) -> TestResult {
     Ok(())
 }
 
+// SPI failures
+
+/// What goes wrong in one SPI transaction.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// It fails before the device gets it.
+    NotSent,
+    /// It fails, but the device did get it.
+    Executed,
+    /// The device does not get it, and nothing notices. Every byte that is read has this value.
+    NoAnswer(u8),
+}
+
+const FAILURES: [Fault; 2] = [Fault::NotSent, Fault::Executed];
+
+#[derive(Default)]
+struct Faults {
+    /// What goes wrong, after this many more transactions.
+    next: Cell<Option<(usize, Fault)>>,
+    /// Every transaction fails.
+    is_disconnected: Cell<bool>,
+}
+
+impl Faults {
+    fn arm(&self, transactions: usize, fault: Fault) {
+        self.next.set(Some((transactions, fault)));
+    }
+
+    /// Whether the fault has happened. If not, it no longer will.
+    fn disarm(&self) -> bool {
+        self.next.take().is_none()
+    }
+
+    fn take(&self) -> Option<Fault> {
+        if self.is_disconnected.get() {
+            return Some(Fault::NotSent);
+        }
+        let (left, fault) = self.next.take()?;
+        if left == 0 {
+            return Some(fault);
+        }
+        self.next.set(Some((left - 1, fault)));
+        None
+    }
+}
+
+/// The SPI device, with faults.
+struct FaultySpi<'a> {
+    spi: &'a mut SpiBus,
+    faults: &'a Faults,
+}
+
+impl ErrorType for FaultySpi<'_> {
+    type Error = SpiError;
+}
+
+impl SpiDevice for FaultySpi<'_> {
+    async fn transaction(
+        &mut self,
+        operations: &mut [SpiOperation<'_, u8>],
+    ) -> Result<(), SpiError> {
+        const ERROR: SpiError = SpiError::Spi(esp_hal::spi::Error::Unknown);
+        match self.faults.take() {
+            None => self.spi.transaction(operations).await,
+            Some(Fault::NotSent) => Err(ERROR),
+            Some(Fault::Executed) => {
+                self.spi.transaction(operations).await?;
+                Err(ERROR)
+            }
+            Some(Fault::NoAnswer(level)) => {
+                for operation in operations {
+                    match operation {
+                        SpiOperation::Read(bytes)
+                        | SpiOperation::Transfer(bytes, _)
+                        | SpiOperation::TransferInPlace(bytes) => bytes.fill(level),
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Without logging the errors that the test causes. It would take most of the time.
+async fn quietly<T>(future: impl Future<Output = T>) -> T {
+    log::set_max_level(LevelFilter::Off);
+    let result = future.await;
+    log::set_max_level(LevelFilter::Info);
+    result
+}
+
+/// Without this, the 250 ms between the controller's checks would make these tests take minutes.
+const CHECK_INTERVAL_MS: u64 = 250;
+
+/// A controller with SPI faults and its own time.
+struct FaultyController<'a> {
+    controller: Controller<FaultySpi<'a>, &'a mut Output<'static>, Delay, 1012>,
+    interrupt: &'a Input<'static>,
+    now_ms: u64,
+    events: Events,
+}
+
+impl<'a> FaultyController<'a> {
+    async fn start(
+        spi: &'a mut SpiBus,
+        reset: &'a mut Output<'static>,
+        interrupt: &'a Input<'static>,
+        faults: &'a Faults,
+        config: Config,
+    ) -> Self {
+        let device = Tcan455x::new(FaultySpi { spi, faults }, reset, Delay, config).with_buffer();
+        Self {
+            controller: quietly(Controller::start(device, 0)).await,
+            interrupt,
+            now_ms: 0,
+            events: Events::default(),
+        }
+    }
+
+    async fn service_after(&mut self, ms: u64) {
+        self.now_ms += ms;
+        let events = &mut self.events;
+        quietly(self.controller.service(
+            self.now_ms,
+            &mut || self.interrupt.is_low(),
+            &mut |event| match event {
+                Event::Received(frame) => events.received.push(frame.id),
+                Event::Sent(event) => events.sent.push(event.marker),
+                Event::Woken(source) => events.woken = Some(source),
+                _ => {}
+            },
+        ))
+        .await;
+    }
+
+    /// Queue a frame, wait until it has been received, and handle that. Returns whether queueing it succeeded.
+    async fn send(&mut self, number: u32) -> bool {
+        let is_queued = quietly(self.controller.queue(&short(number))).await.is_ok();
+        Timer::after_micros(100).await;
+        self.service_after(0).await;
+        is_queued
+    }
+
+    /// Let time pass until the controller is on the bus, for at most two seconds of its time.
+    async fn wait_until_on_bus(&mut self) -> bool {
+        for _ in 0..8 {
+            self.service_after(CHECK_INTERVAL_MS).await;
+            if self.controller.is_on_bus() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether it is on the bus soon, and then sends and receives.
+    async fn works(&mut self) -> bool {
+        if !self.wait_until_on_bus().await {
+            return false;
+        }
+        // What a fault may have left behind
+        self.service_after(CHECK_INTERVAL_MS).await;
+        self.events = Events::default();
+        let is_queued = self.send(77).await;
+        self.service_after(CHECK_INTERVAL_MS).await;
+        is_queued && self.events.received == [Id::Extended(77)] && self.events.sent == [77]
+    }
+}
+
+/// Without room for a delay: reading must continue at once after a failure.
+const TIGHT: Config = Config {
+    rx_fifo0: RxFifo {
+        watermark: 3,
+        ..RxFifo::new(4, DataSize::Bytes64)
+    },
+    tx_events: TxEvents {
+        elements: 4,
+        watermark: 3,
+    },
+    ..BASE
+}
+.validated();
+
+/// Let every transaction fail in turn, those of the regular checks included, while frames arrive one by one.
+async fn spi_failures_lose_nothing(board: &mut Board) -> TestResult {
+    // The interrupt of every frame, and watermarks with little room behind them
+    for config in [BASE, TIGHT] {
+        let faults = Faults::default();
+        let (spi, reset) = (&mut board.spi, &mut board.reset);
+        let mut test = FaultyController::start(spi, reset, &board.interrupt, &faults, config).await;
+        test.controller.set_bus_wanted(true).await;
+        check!(test.wait_until_on_bus().await);
+        for fault in FAILURES {
+            let mut count = 0;
+            loop {
+                let context = (count, fault);
+                test.events = Events::default();
+                let mut expected = Vec::new();
+                let mut unsure = Vec::new();
+                faults.arm(count, fault);
+                for number in 0..12 {
+                    let is_armed = faults.next.get().is_some();
+                    let is_queued = test.send(number).await;
+                    if !is_queued {
+                        // It may have been sent all the same. Only the failure itself is a reason for this.
+                        check!(is_armed);
+                        unsure.push(Id::Extended(number));
+                    }
+                    expected.push(Id::Extended(number));
+                    if number == 1 {
+                        test.service_after(CHECK_INTERVAL_MS).await;
+                    }
+                    check!(test.controller.is_on_bus());
+                }
+                let has_failed = faults.disarm();
+                test.service_after(CHECK_INTERVAL_MS).await;
+                expected.retain(|id| !unsure.contains(id) || test.events.received.contains(id));
+                check_eq!(test.events.received, expected, context);
+                let markers = expected.iter().map(|id| match id {
+                    Id::Extended(number) => *number as u8,
+                    Id::Standard(_) => u8::MAX,
+                });
+                check_eq!(test.events.sent, Vec::from_iter(markers), context);
+                if !has_failed {
+                    break;
+                }
+                count += 1;
+            }
+            info!("  {count} transactions, {fault:?}");
+            check!(count >= 40);
+        }
+    }
+    Ok(())
+}
+
+/// Let any transaction be missed without an error, as with a bad contact.
+async fn missing_answers_are_recovered_from(board: &mut Board) -> TestResult {
+    let faults = Faults::default();
+    let (spi, reset) = (&mut board.spi, &mut board.reset);
+    let mut test = FaultyController::start(spi, reset, &board.interrupt, &faults, TIGHT).await;
+    test.controller.set_bus_wanted(true).await;
+    check!(test.wait_until_on_bus().await);
+    for fault in [Fault::NoAnswer(0xFF), Fault::NoAnswer(0)] {
+        let mut count = 0;
+        loop {
+            faults.arm(count, fault);
+            for number in 0..4 {
+                test.send(number).await;
+            }
+            test.service_after(CHECK_INTERVAL_MS).await;
+            let has_failed = faults.disarm();
+            if !test.works().await {
+                error!("  does not work after {fault:?} in transaction {count}");
+                return Err(Failed);
+            }
+            if !has_failed {
+                break;
+            }
+            count += 1;
+        }
+        info!("  {count} transactions, {fault:?}");
+        check!(count >= 20);
+    }
+    Ok(())
+}
+
+async fn spi_outage_is_survived(board: &mut Board) -> TestResult {
+    let faults = Faults::default();
+    let (spi, reset) = (&mut board.spi, &mut board.reset);
+    let mut test = FaultyController::start(spi, reset, &board.interrupt, &faults, BASE).await;
+    test.controller.set_bus_wanted(true).await;
+    check!(test.wait_until_on_bus().await);
+    check!(test.controller.queue(&short(1)).await.is_ok());
+    Timer::after_micros(100).await;
+
+    faults.is_disconnected.set(true);
+    for _ in 0..40 {
+        test.service_after(CHECK_INTERVAL_MS).await;
+        check!(!test.controller.is_on_bus());
+    }
+    let result = quietly(test.controller.queue(&short(2))).await;
+    check_eq!(result, Err(SendError::OffBus));
+    faults.is_disconnected.set(false);
+
+    check!(test.wait_until_on_bus().await);
+    // A reset would have cleared it
+    check_eq!(test.events.received, [Id::Extended(1)]);
+    check_eq!(test.events.sent, [1]);
+    check!(test.works().await);
+    Ok(())
+}
+
+async fn spi_failures_while_configuring(board: &mut Board) -> TestResult {
+    for fault in FAILURES {
+        let mut count = 0;
+        loop {
+            let faults = Faults::default();
+            faults.arm(count, fault);
+            let (spi, reset) = (&mut board.spi, &mut board.reset);
+            let mut test =
+                FaultyController::start(spi, reset, &board.interrupt, &faults, BASE).await;
+            let has_failed = faults.disarm();
+            check_eq!(test.controller.is_configured(), !has_failed, (count, fault));
+            quietly(test.controller.set_bus_wanted(true)).await;
+            check!(test.works().await);
+            if !has_failed {
+                break;
+            }
+            count += 1;
+        }
+        info!("  {count} transactions, {fault:?}");
+        check!(count >= 60);
+    }
+    Ok(())
+}
+
+async fn spi_failures_while_falling_asleep(board: &mut Board) -> TestResult {
+    let faults = Faults::default();
+    let (spi, reset) = (&mut board.spi, &mut board.reset);
+    let mut test = FaultyController::start(spi, reset, &board.interrupt, &faults, BASE).await;
+    for fault in FAILURES {
+        let mut count = 0;
+        loop {
+            check!(test.controller.is_configured());
+            faults.arm(count, fault);
+            let is_asleep = quietly(test.controller.sleep()).await;
+            let has_failed = faults.disarm();
+            check_eq!(is_asleep, !has_failed, (count, fault));
+            check_eq!(test.controller.is_asleep(), is_asleep);
+            if !has_failed {
+                quietly(test.controller.wake()).await;
+                break;
+            }
+            // Configured again, also if it did fall asleep
+            for _ in 0..2 {
+                test.service_after(CHECK_INTERVAL_MS).await;
+            }
+            check_eq!(test.controller.device().mode().await?, Mode::Standby);
+            count += 1;
+        }
+        info!("  {count} transactions, {fault:?}");
+        check!(count >= 60);
+    }
+    Ok(())
+}
+
+async fn spi_failures_while_waking_up(board: &mut Board) -> TestResult {
+    let faults = Faults::default();
+    let (spi, reset) = (&mut board.spi, &mut board.reset);
+    let wake = &mut board.wake;
+    let mut test = FaultyController::start(spi, reset, &board.interrupt, &faults, BASE).await;
+    for fault in FAILURES {
+        let mut count = 0;
+        loop {
+            wake.set_low();
+            Timer::after_millis(1).await;
+            check!(quietly(test.controller.sleep()).await);
+            Timer::after_millis(1).await;
+            wake.set_high();
+            Timer::after_millis(5).await;
+            test.events = Events::default();
+            faults.arm(count, fault);
+            test.service_after(CHECK_INTERVAL_MS).await;
+            let has_failed = faults.disarm();
+            for _ in 0..3 {
+                test.service_after(CHECK_INTERVAL_MS).await;
+            }
+            check_eq!(test.events.woken, Some(WakeSource::WakePin), (count, fault));
+            check!(test.controller.is_configured() && !test.controller.is_asleep());
+            if !has_failed {
+                break;
+            }
+            count += 1;
+        }
+        info!("  {count} transactions, {fault:?}");
+        check!(count >= 60);
+    }
+    Ok(())
+}
+
+/// The kind of an SPI error is not lost if clearing it fails.
+async fn spi_failures_do_not_hide_spi_errors(board: &mut Board) -> TestResult {
+    let mut device = device(&mut board.spi, &mut board.reset, BASE);
+    device.configure().await?;
+    device.take_device_interrupts().await?;
+    for fault in FAILURES {
+        let mut count = 0;
+        loop {
+            // An opcode that does not exist
+            let sent = board.spi.write(&[0x99, 0, 0, 1, 0, 0, 0, 0]).await;
+            check!(sent.is_ok());
+            let faults = Faults::default();
+            let spi = FaultySpi {
+                spi: &mut board.spi,
+                faults: &faults,
+            };
+            let mut device = Tcan455x::new(spi, &mut board.reset, Delay, BASE);
+            faults.arm(count, fault);
+            let first = device.take_device_interrupts().await;
+            let has_failed = faults.disarm();
+            check_eq!(first.is_err(), has_failed, (count, fault));
+            let (flags, errors) = match first {
+                Ok(result) => result,
+                Err(_) => device.take_device_interrupts().await?,
+            };
+            check!(flags.intersects(DeviceInterrupts::SPI_ERROR));
+            check!(errors.intersects(SpiErrors::INVALID_COMMAND));
+            let (flags, errors) = device.take_device_interrupts().await?;
+            check!(!flags.intersects(DeviceInterrupts::SPI_ERROR));
+            check_eq!(errors, SpiErrors::NONE);
+            check!(board.interrupt.is_high());
+            if !has_failed {
+                break;
+            }
+            count += 1;
+        }
+        check!(count >= 3);
+    }
+    Ok(())
+}
+
 // These send on the bus
 
 async fn external_loopback(board: &mut Board) -> TestResult {
@@ -1740,6 +2216,27 @@ async fn external_loopback(board: &mut Board) -> TestResult {
     let mut device = on_bus(&mut board.spi, &mut board.reset, config).await?;
     for number in 0..20 {
         round_trip(&mut device, &long(number)).await?;
+    }
+    Ok(())
+}
+
+/// Only this path has a transceiver delay to compensate.
+async fn delay_compensation(board: &mut Board) -> TestResult {
+    for data in [2_000_000, 5_000_000] {
+        let config = Config {
+            operation: Operation::ExternalLoopback,
+            fd: Some(Fd::new(BitTiming::data(Clock::Mhz40, data, 750).unwrap())),
+            ..BASE
+        };
+        let mut device = on_bus(&mut board.spi, &mut board.reset, config).await?;
+        for number in 0..20 {
+            let frame = TxFrame::fd(Id::Extended(number), &[0x55; 64], true).unwrap();
+            round_trip(&mut device, &frame).await?;
+        }
+        let status = device.protocol_status().await?;
+        info!("  {} at {data} bit/s", status.delay_compensation);
+        check!(status.delay_compensation > 0);
+        check_eq!(device.error_counters().await?.logged, 0, data);
     }
     Ok(())
 }
@@ -1808,11 +2305,13 @@ impl Summary {
         let is_ok = match with_timeout(TEST_TIMEOUT, test).await {
             Ok(result) => result.is_ok(),
             Err(_) => {
+                log::set_max_level(LevelFilter::Info);
                 error!("  timed out");
                 false
             }
         };
         let ms = start.elapsed().as_millis();
+        log::set_max_level(LevelFilter::Info); // It may have been interrupted while this was off
         if is_ok {
             self.passed += 1;
             info!("test {name} ... ok ({ms} ms)");
@@ -1868,6 +2367,7 @@ async fn main(_spawner: Spawner) {
         rx_fifo_overwrites,
         receive_one_at_a_time,
         watermark_and_timeout,
+        timeouts_of_the_other_fifos,
         bulk_transfers,
         smallest_transfer_buffer,
         standard_filters,
@@ -1902,10 +2402,18 @@ async fn main(_spawner: Spawner) {
         controller_watchdog,
         queues,
         several_senders,
+        spi_failures_lose_nothing,
+        missing_answers_are_recovered_from,
+        spi_outage_is_survived,
+        spi_failures_while_configuring,
+        spi_failures_while_falling_asleep,
+        spi_failures_while_waking_up,
+        spi_failures_do_not_hide_spi_errors,
     );
     if WITH_BUS {
         run!(summary, board:
             external_loopback,
+            delay_compensation,
             dominant_and_recessive_output,
             missing_acknowledgement,
         );
