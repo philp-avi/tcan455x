@@ -25,9 +25,11 @@ The TCAN4551-Q1 should work, as it has the same CAN controller and SPI protocol.
 one, please report how it went.
 
 Two TCAN4550 have been tested on one bus, with classic CAN and CAN FD at up to 8 Mbps, bus-off, waking up from traffic,
-and resets while the other one sends. These have not been tested with a real device:
+and resets while the other one sends. The driver also works as expected in a vehicle: polling a 2025 Toyota 4Runner
+through its OBD-II port, with classic CAN. These have not been tested with a real device:
 
-- Traffic with CAN controllers of other manufacturers, or with more than two nodes.
+- CAN FD traffic with CAN controllers of other manufacturers.
+- Traffic with more than two nodes. The OBD-II port may only connect to a gateway.
 - Undervoltage and thermal shutdown, only with the simulated device.
 - The watchdog action that pulses INH, only with the simulated device.
 
@@ -72,6 +74,9 @@ With [`embedded-can`](https://docs.rs/embedded-can), `TxFrame` implements `Frame
 | nWKRQ | If it has a pull-up, set `Pins::nwkrq_open_drain` | DS 8.3.10 |
 
 The device needs its VSUP supply to answer on SPI. Without it, configuring fails with `Error::NotResponding`.
+
+For an example with an ESP32-S3, see the
+[schematic of the test board](https://github.com/philp-avi/tcan455x/tree/main/esp32s3#connections).
 
 ## Which type to use
 

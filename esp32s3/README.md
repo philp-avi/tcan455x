@@ -1,6 +1,9 @@
 # Tests on an ESP32-S3
 
-These programs run the driver with a real TCAN4550. They are not part of the published crate.
+These programs run the driver with a real TCAN4550. They are not part of the published crate. They are written for this
+board, which plugs into an OBD-II port. For another one, change the [connections](#connections).
+
+<img src="images/photo.jpg" width="400" alt="The board, with an OBD-II plug, a USB-C port, the ESP32-S3 module and the TCAN4550">
 
 | Program | What it does |
 |---|---|
@@ -72,7 +75,14 @@ They are in `src/board.rs`, and those of `can_echo` in the example itself.
 | WAKE | GPIO10 | Through an inverter: low holds WAKE high. Only for `can_test` |
 | GPIO1 | GPIO7 | Only for `can_test` |
 | GPO2 | GPIO1 | Only for `can_test` |
-| nWKRQ | GPIO8 | With a pull-up to VIO. Only for `can_test` |
+| nWKRQ | GPIO8 | With the internal pull-up of the ESP32-S3. Only for `can_test` |
 
 The device has a 40 MHz crystal and needs its VSUP supply, such as 12 V. The log goes to the USB port of the ESP32-S3
-itself. GPIO12 and GPIO13 are held low for other parts of the board used here.
+itself. GPIO12 and GPIO13 control the relay outputs of the board, and are held low.
+
+![Schematic of the connections between the CAN bus, the TCAN4550 and the ESP32-S3](images/schematic.png)
+
+This is only a part of the schematic. Among other things, it does not show the power supply and the connectors.
+
+The solder jumpers JP1 and JP2, marked TERM on the board, connect 120 ohm between CANH and CANL. Close both of them for
+`can_pair`. Leave them open on a bus that already has 120 ohm at both ends, such as in a vehicle.

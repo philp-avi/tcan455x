@@ -86,7 +86,7 @@ const BASE: Config = Config {
         watermark: 0,
     },
     pins: Pins {
-        nwkrq_open_drain: true, // The board has a pull-up to VIO
+        nwkrq_open_drain: true, // The ESP32-S3 pulls it up to VIO
         ..Config::DEFAULT.pins
     },
     ..Config::DEFAULT

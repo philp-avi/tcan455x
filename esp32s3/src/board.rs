@@ -32,7 +32,7 @@ pub struct Board {
     /// Can also be an input of the device.
     pub gpio1: Flex<'static>,
     pub gpo2: Input<'static>,
-    /// With a pull-up to VIO on the board.
+    /// Needs the internal pull-up, as the board has none.
     pub nwkrq: Input<'static>,
     /// Outputs for other parts of the board, which stay low.
     _unused: [Output<'static>; 2],

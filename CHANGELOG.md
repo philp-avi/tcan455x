@@ -3,6 +3,11 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Documentation: the driver has been tested in a vehicle, through the OBD-II port with classic CAN, and there is a
+  schematic of the test board. The code has not changed.
+
 ## [0.1.3] - 2026-12-30
 
 ### Changed
