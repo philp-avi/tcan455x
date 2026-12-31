@@ -4,6 +4,8 @@
 //! By default nothing is sent on the CAN bus: the device receives its own frames through its internal loopback, or only
 //! listens. To include the tests that do send, disconnect everything from the bus and set the environment variable
 //! `CAN_TEST_BUS=1` when building. These disturb every other node: one holds the bus dominant.
+//!
+//! `CAN_TEST_LONG=1` adds the tests of the fail-safe, which take about 10 minutes.
 
 #![no_std]
 #![no_main]
@@ -11,7 +13,7 @@
 extern crate alloc;
 
 use alloc::{boxed::Box, vec::Vec};
-use core::{cell::Cell, pin::Pin};
+use core::cell::Cell;
 
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select, select3};
@@ -35,54 +37,33 @@ use tcan455x::{
     split,
     status::{Activity, BusError, HighPriorityStorage, PinTest, TxStatus},
 };
-use tcan455x_esp32s3::board::{Board, SpiBus, SpiError};
+use tcan455x_esp32s3::{
+    board::{Board, SpiBus, SpiError},
+    check, check_eq,
+    testing::{
+        Device, Events, Failed, Summary, TestController, TestResult, controller_on_bus, device,
+        now_ms, on_bus, service_until,
+    },
+};
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
 /// Whether to run the tests that send on the bus.
 const WITH_BUS: bool = option_env!("CAN_TEST_BUS").is_some();
 
+/// Whether to run the tests that take minutes.
+const WITH_LONG: bool = option_env!("CAN_TEST_LONG").is_some();
+
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+const LONG_TEST_TIMEOUT: Duration = Duration::from_secs(8 * 60);
 
 /// Registers that the driver does not have a function for.
 const SCRATCH_PAD: u16 = 0x0808;
 const TX_REQUESTS: u16 = 0x10CC;
 const MODES: u16 = 0x0800;
 const MODE_BITS: u32 = 0b11 << 6;
-
-type Device<'a> = Tcan455x<&'a mut SpiBus, &'a mut Output<'static>, Delay, 1012>;
-
-/// A test failed, and has logged why.
-struct Failed;
-
-type TestResult<T = ()> = Result<T, Failed>;
-
-impl From<Error<SpiError>> for Failed {
-    fn from(error: Error<SpiError>) -> Self {
-        error!("  the driver returned an error: {error}");
-        Self
-    }
-}
-
-macro_rules! check {
-    ($condition:expr $(,)?) => {
-        if !$condition {
-            error!("  line {}: not true: {}", line!(), stringify!($condition));
-            return Err(Failed);
-        }
-    };
-}
-
-macro_rules! check_eq {
-    ($left:expr, $right:expr $(, $context:expr)? $(,)?) => {{
-        let (left, right) = (&$left, &$right);
-        if left != right {
-            error!("  line {}: {} is {left:?}, not {right:?}", line!(), stringify!($left));
-            $(error!("  with {:?}", $context);)?
-            return Err(Failed);
-        }
-    }};
-}
+const DEVICE_FLAGS: u16 = 0x0820;
+const MESSAGE_RAM: u16 = 0x8000;
 
 /// 1 Mbps and 2 Mbps in internal loopback, with two dedicated and eight shared TX buffers and eight events.
 const BASE: Config = Config {
@@ -119,21 +100,11 @@ const SLOW: Config = Config {
 }
 .validated();
 
-fn device<'a>(spi: &'a mut SpiBus, reset: &'a mut Output<'static>, config: Config) -> Device<'a> {
-    Tcan455x::new(spi, reset, Delay, config).with_buffer()
+const FAIL_SAFE: Config = Config {
+    fail_safe: true,
+    ..BASE
 }
-
-/// The device, configured and in normal mode.
-async fn on_bus<'a>(
-    spi: &'a mut SpiBus,
-    reset: &'a mut Output<'static>,
-    config: Config,
-) -> TestResult<Device<'a>> {
-    let mut device = device(spi, reset, config);
-    device.configure().await?;
-    device.set_mode(Mode::Normal).await?;
-    Ok(device)
-}
+.validated();
 
 fn standard(id: u16, data: &[u8]) -> TxFrame {
     TxFrame::classic(Id::Standard(id), data).unwrap()
@@ -187,12 +158,17 @@ async fn wait_until_sent(device: &mut Device<'_>) -> TestResult {
     Ok(())
 }
 
-fn ids(frames: &[RxFrame]) -> Vec<Id> {
-    frames.iter().map(|frame| frame.id).collect()
+/// Read a word without the driver. Returns the first byte that the device sends, its global status, as well.
+async fn read_raw(spi: &mut SpiBus, address: u16) -> TestResult<(u8, u32)> {
+    let [high, low] = address.to_be_bytes();
+    let mut bytes = [0x41, high, low, 1, 0, 0, 0, 0];
+    check!(spi.transfer_in_place(&mut bytes).await.is_ok());
+    let [status, _, _, _, value @ ..] = bytes;
+    Ok((status, u32::from_be_bytes(value)))
 }
 
-fn now_ms() -> u64 {
-    Instant::now().as_millis()
+fn ids(frames: &[RxFrame]) -> Vec<Id> {
+    frames.iter().map(|frame| frame.id).collect()
 }
 
 // The device itself
@@ -892,6 +868,62 @@ async fn rx_buffers(board: &mut Board) -> TestResult {
     Ok(())
 }
 
+/// The device does not overwrite the frame. The next one goes on to the other filters, as if this one did not match.
+async fn rx_buffer_keeps_an_unread_frame(board: &mut Board) -> TestResult {
+    const TO_BUFFER: StandardFilter = StandardFilter::to_buffer(0x10, 0);
+    const ALONE: &[StandardFilter] = &[TO_BUFFER];
+    const WITH_ANOTHER: &[StandardFilter] =
+        &[TO_BUFFER, StandardFilter::exact(0x10, Action::StoreInFifo1)];
+    let fifos = [RxSource::Fifo0, RxSource::Fifo1];
+    for (standard_filters, unmatched_standard, next) in [
+        (
+            WITH_ANOTHER,
+            Unmatched::Reject,
+            Some((RxSource::Fifo1, Some(1))),
+        ),
+        (
+            ALONE,
+            Unmatched::StoreInFifo0,
+            Some((RxSource::Fifo0, None)),
+        ),
+        (ALONE, Unmatched::Reject, None),
+    ] {
+        let config = Config {
+            standard_filters,
+            unmatched_standard,
+            rx_fifo1: RxFifo::new(4, DataSize::Bytes8),
+            rx_buffers: RxBuffers {
+                count: 1,
+                data_size: DataSize::Bytes8,
+            },
+            ..BASE
+        };
+        let mut device = on_bus(&mut board.spi, &mut board.reset, config).await?;
+        // Reading the buffer makes room for the next frame
+        for round in 0..3 {
+            for number in 1..=3 {
+                device.queue(&standard(0x10, &[round, number])).await?;
+            }
+            wait_until_sent(&mut device).await?;
+            Timer::after_micros(50).await;
+            check_eq!(device.new_rx_buffers().await?, 1);
+            let frame = device.receive(RxSource::Buffer(0)).await?;
+            check!(frame.is_some_and(|frame| frame.data() == [round, 1]));
+            check_eq!(device.receive(RxSource::Buffer(0)).await?, None);
+            for source in fifos {
+                let filter = next.and_then(|(to, filter)| (to == source).then_some(filter));
+                let count = if filter.is_some() { 2 } else { 0 };
+                let frames = receive(&mut device, source, count).await?;
+                for (frame, number) in frames.iter().zip([2, 3]) {
+                    check_eq!(frame.data(), [round, number]);
+                    check_eq!(Some(frame.filter), filter);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn debug_messages(board: &mut Board) -> TestResult {
     const FILTERS: &[StandardFilter] = &[
         StandardFilter::to_debug_buffer(0x20, DebugMessage::A, 0),
@@ -1200,6 +1232,34 @@ async fn sleep_until_configured(board: &mut Board) -> TestResult {
     Ok(())
 }
 
+/// After normal mode, the registers and SPI stay on until the bus has been silent for tSILENCE, 0.6 to 1.2 s (DS figure
+/// 17). This fails if another node sends meanwhile.
+async fn sleep_after_normal_mode(board: &mut Board) -> TestResult {
+    for (normal_ms, answers) in [(0, true), (300, true), (1300, false)] {
+        let mut device = on_bus(&mut board.spi, &mut board.reset, BASE).await?;
+        let start = Instant::now();
+        Timer::after_millis(normal_ms).await;
+        let modes = device.read_register(MODES).await?;
+        device.write_register(MODES, modes & !MODE_BITS).await?;
+        Timer::after_millis(2).await;
+        check!(board.nwkrq.is_high());
+        check_eq!(device.is_responding().await?, answers, normal_ms);
+        if answers {
+            check_eq!(device.mode().await?, Mode::Sleep);
+            check!(device.is_configured().await?);
+            // Only a reset or a wake-up ends this
+            check_eq!(device.set_mode(Mode::Normal).await, Err(Error::ModeRefused));
+            while device.is_responding().await? {
+                Timer::after_millis(5).await;
+            }
+            let ms = start.elapsed().as_millis();
+            info!("  off {ms} ms after entering normal mode");
+            check!((600..=1200).contains(&ms));
+        }
+    }
+    Ok(())
+}
+
 /// The device needs longer to start after a longer sleep.
 async fn repeated_sleep(board: &mut Board) -> TestResult {
     let mut device = device(&mut board.spi, &mut board.reset, BASE);
@@ -1289,6 +1349,84 @@ async fn ecc_errors(board: &mut Board) -> TestResult {
         check!(flags.intersects(CanInterrupts::RAM_ERROR_CORRECTED));
         check!(!flags.intersects(CanInterrupts::RAM_ERROR_UNCORRECTED));
     }
+    Ok(())
+}
+
+/// The memory has random content after a sleep, so many words have an error that cannot be corrected. The device only
+/// notices that when the word is read. The global status shows it from the next transaction on.
+async fn uncorrectable_memory_errors(board: &mut Board) -> TestResult {
+    const ECC_ERROR: u32 = 1 << 16;
+    const WORDS: u16 = 512;
+    let mut device = device(&mut board.spi, &mut board.reset, BASE);
+    device.configure().await?;
+    device.sleep().await?;
+    Timer::after_secs(3).await;
+    board.wake.set_high();
+    Timer::after_millis(10).await;
+
+    let mut errors = 0;
+    for address in (MESSAGE_RAM..).step_by(4).take(usize::from(WORDS)) {
+        let mut device = self::device(&mut board.spi, &mut board.reset, BASE);
+        device.take_device_interrupts().await?;
+        let (status, flags) = read_raw(&mut board.spi, DEVICE_FLAGS).await?;
+        check_eq!((status & 0x81, flags & ECC_ERROR), (0, 0), address);
+        let (status, _) = read_raw(&mut board.spi, address).await?;
+        check_eq!(status & 0x81, 0, address);
+        let (status, flags) = read_raw(&mut board.spi, DEVICE_FLAGS).await?;
+        let has_error = flags & ECC_ERROR != 0;
+        check_eq!(status & 0x81, if has_error { 0x81 } else { 0 }, address);
+        errors += u32::from(has_error);
+    }
+    info!("  {errors} of {WORDS} words");
+    check!(errors > 0);
+
+    // Configuring the device overwrites the whole memory
+    let mut device = self::device(&mut board.spi, &mut board.reset, BASE);
+    device.configure().await?;
+    device.take_device_interrupts().await?;
+    for address in (MESSAGE_RAM..).step_by(4).take(usize::from(WORDS)) {
+        check_eq!(device.read_register(address).await?, 0, address);
+    }
+    let (flags, _) = device.take_device_interrupts().await?;
+    check!(!flags.intersects(DeviceInterrupts::RAM_ERROR_UNCORRECTED));
+    Ok(())
+}
+
+/// How many milliseconds it takes until the device reports a silent bus. This clears the flag.
+async fn until_silent(device: &mut Device<'_>, with_frames: bool) -> TestResult<Option<u64>> {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1500) {
+        let (flags, _) = device.take_device_interrupts().await?;
+        if flags.intersects(DeviceInterrupts::CAN_SILENT) {
+            return Ok(Some(start.elapsed().as_millis()));
+        }
+        if with_frames {
+            round_trip(device, &long(1)).await?;
+        }
+        Timer::after_millis(5).await;
+    }
+    Ok(None)
+}
+
+/// The device reports a silence once, counted from entering normal mode. This fails if another node sends meanwhile.
+async fn silent_bus(board: &mut Board) -> TestResult {
+    let mut device = device(&mut board.spi, &mut board.reset, BASE);
+    device.configure().await?;
+    check_eq!(until_silent(&mut device, false).await?, None);
+    // Frames in internal loopback are not on the bus
+    for with_frames in [false, true] {
+        device.set_mode(Mode::Normal).await?;
+        let ms = until_silent(&mut device, with_frames).await?;
+        info!("  after {ms:?} ms");
+        check!(ms.is_some_and(|ms| (600..=1200).contains(&ms)));
+        check_eq!(until_silent(&mut device, with_frames).await?, None);
+        device.set_mode(Mode::Standby).await?;
+    }
+    // Also if it has left normal mode since
+    device.set_mode(Mode::Normal).await?;
+    device.set_mode(Mode::Standby).await?;
+    let ms = until_silent(&mut device, false).await?;
+    check!(ms.is_some_and(|ms| (600..=1200).contains(&ms)));
     Ok(())
 }
 
@@ -1409,66 +1547,6 @@ async fn blocking_controller(board: &mut Board) -> TestResult {
 
 // The controller
 
-type TestController<'a> = Controller<&'a mut SpiBus, &'a mut Output<'static>, Delay, 1012>;
-
-/// What a controller reported.
-#[derive(Default)]
-struct Events {
-    received: Vec<Id>,
-    sent: Vec<u8>,
-    can: CanInterrupts,
-    device: DeviceInterrupts,
-    woken: Option<WakeSource>,
-}
-
-/// Service the controller until the condition is met, for at most this long. Returns whether it was.
-async fn service_until(
-    controller: &mut TestController<'_>,
-    interrupt: &Input<'static>,
-    events: &mut Events,
-    ms: u64,
-    condition: impl Fn(&TestController<'_>, &Events) -> bool,
-) -> bool {
-    let end = now_ms() + ms;
-    while now_ms() < end {
-        controller
-            .service(
-                now_ms(),
-                &mut || interrupt.is_low(),
-                &mut |event| match event {
-                    Event::Received(frame) => events.received.push(frame.id),
-                    Event::Sent(event) => events.sent.push(event.marker),
-                    Event::Interrupts(flags) => events.can = events.can | flags,
-                    Event::DeviceInterrupts(flags, _) => events.device = events.device | flags,
-                    Event::Woken(source) => events.woken = Some(source),
-                    _ => {}
-                },
-            )
-            .await;
-        if condition(controller, events) {
-            return true;
-        }
-        Timer::after_micros(500).await;
-    }
-    false
-}
-
-/// A controller that is on the bus.
-async fn controller_on_bus<'a>(
-    spi: &'a mut SpiBus,
-    reset: &'a mut Output<'static>,
-    interrupt: &Input<'static>,
-    config: Config,
-) -> TestResult<TestController<'a>> {
-    let mut controller = Controller::start(device(spi, reset, config), now_ms()).await;
-    check!(controller.is_configured());
-    controller.set_bus_wanted(true).await;
-    let events = &mut Events::default();
-    let is_on_bus = |controller: &TestController<'_>, _: &Events| controller.is_on_bus();
-    check!(service_until(&mut controller, interrupt, events, 1000, is_on_bus).await);
-    Ok(controller)
-}
-
 async fn controller(board: &mut Board) -> TestResult {
     let device = device(&mut board.spi, &mut board.reset, BASE);
     let mut controller = Controller::start(device, now_ms()).await;
@@ -1556,20 +1634,28 @@ async fn controller_restores_a_lost_configuration(board: &mut Board) -> TestResu
     Ok(())
 }
 
-/// After a fault the device goes to sleep by itself, but may keep its configuration.
+/// After a fault the device goes to sleep by itself, but keeps its configuration until the bus has been silent.
 async fn controller_wakes_a_device_that_fell_asleep(board: &mut Board) -> TestResult {
     let (spi, reset) = (&mut board.spi, &mut board.reset);
     let interrupt = &board.interrupt;
     let mut controller = controller_on_bus(spi, reset, interrupt, BASE).await?;
-    for wanted in [true, false] {
+    for (wanted, silent) in [(true, false), (true, true), (false, false)] {
+        let mut events = Events::default();
+        if silent {
+            service_until(&mut controller, interrupt, &mut events, 1300, |_, _| false).await;
+        }
         controller.set_bus_wanted(wanted).await;
         let modes = controller.device().read_register(MODES).await?;
         let sleep = modes & !MODE_BITS;
         controller.device().write_register(MODES, sleep).await?;
         Timer::after_millis(2).await;
-        check_eq!(controller.device().mode().await?, Mode::Sleep);
-        let mut events = Events::default();
-        service_until(&mut controller, interrupt, &mut events, 300, |_, _| false).await;
+        if silent {
+            check!(!controller.device().is_responding().await?);
+        } else {
+            check_eq!(controller.device().mode().await?, Mode::Sleep);
+        }
+        // Lost registers are read twice before the device is configured again
+        service_until(&mut controller, interrupt, &mut events, 600, |_, _| false).await;
         check_eq!(controller.is_on_bus(), wanted);
         let mode = if wanted { Mode::Normal } else { Mode::Standby };
         check_eq!(controller.device().mode().await?, mode);
@@ -2307,38 +2393,29 @@ async fn missing_acknowledgement(board: &mut Board) -> TestResult {
     Ok(())
 }
 
-struct Summary {
-    passed: u32,
-    failed: Vec<&'static str>,
+// These take minutes
+
+/// The device goes to sleep if the silent flag stays set for tINACTIVE, 2 to 6 minutes (DS 8.4.5). This and the next one
+/// fail if another node sends meanwhile.
+async fn fail_safe_ends_a_long_silence(board: &mut Board) -> TestResult {
+    let _device = on_bus(&mut board.spi, &mut board.reset, FAIL_SAFE).await?;
+    let start = Instant::now();
+    board.nwkrq.wait_for_high().await;
+    let seconds = start.elapsed().as_secs();
+    info!("  asleep after {seconds} s");
+    check!((120..=360).contains(&seconds));
+    Ok(())
 }
 
-impl Summary {
-    /// The future is boxed because the compiler would otherwise make one function of all tests, which is too large for
-    /// the processor's instructions.
-    async fn run(
-        &mut self,
-        name: &'static str,
-        test: Pin<Box<dyn Future<Output = TestResult> + '_>>,
-    ) {
-        let start = Instant::now();
-        let is_ok = match with_timeout(TEST_TIMEOUT, test).await {
-            Ok(result) => result.is_ok(),
-            Err(_) => {
-                log::set_max_level(LevelFilter::Info);
-                error!("  timed out");
-                false
-            }
-        };
-        let ms = start.elapsed().as_millis();
-        log::set_max_level(LevelFilter::Info); // It may have been interrupted while this was off
-        if is_ok {
-            self.passed += 1;
-            info!("test {name} ... ok ({ms} ms)");
-        } else {
-            self.failed.push(name);
-            error!("test {name} ... FAILED ({ms} ms)");
-        }
-    }
+/// The flag is not set again during the same silence, so clearing it once turns the fail-safe off until there has been
+/// traffic.
+async fn fail_safe_ends_with_the_silent_flag(board: &mut Board) -> TestResult {
+    let mut device = on_bus(&mut board.spi, &mut board.reset, FAIL_SAFE).await?;
+    check!(until_silent(&mut device, false).await?.is_some());
+    let asleep = with_timeout(Duration::from_secs(370), board.nwkrq.wait_for_high()).await;
+    check!(asleep.is_err());
+    check_eq!(device.mode().await?, Mode::Normal);
+    Ok(())
 }
 
 macro_rules! run {
@@ -2358,11 +2435,7 @@ async fn main(_spawner: Spawner) {
     esp_alloc::heap_allocator!(size: 64 * 1024);
 
     Timer::after_secs(2).await; // Time to connect the monitor
-    let mut summary = Summary {
-        passed: 0,
-        failed: Vec::new(),
-    };
-    let start = Instant::now();
+    let mut summary = Summary::new(TEST_TIMEOUT);
     run!(summary, board:
         identity,
         configuration_and_software_reset,
@@ -2393,6 +2466,7 @@ async fn main(_spawner: Spawner) {
         extended_filters,
         unmatched_and_remote_frames,
         rx_buffers,
+        rx_buffer_keeps_an_unread_frame,
         debug_messages,
         high_priority,
         timestamps,
@@ -2404,10 +2478,13 @@ async fn main(_spawner: Spawner) {
         interrupt_lines_on_the_other_pins,
         pin_test,
         sleep_until_configured,
+        sleep_after_normal_mode,
         repeated_sleep,
         wake_pin,
         status,
         ecc_errors,
+        uncorrectable_memory_errors,
+        silent_bus,
         silent_operations,
         interrupted_calls_lose_nothing,
         blocking_driver,
@@ -2444,19 +2521,13 @@ async fn main(_spawner: Spawner) {
     let _ = device(&mut board.spi, &mut board.reset, BASE)
         .configure()
         .await;
-    for name in &summary.failed {
-        error!("failed: {name}");
+    if WITH_LONG {
+        summary.timeout = LONG_TEST_TIMEOUT;
+        run!(summary, board:
+            fail_safe_ends_a_long_silence,
+            fail_safe_ends_with_the_silent_flag,
+        );
     }
-    info!(
-        "test result: {}. {} passed; {} failed; finished in {} ms",
-        if summary.failed.is_empty() {
-            "ok"
-        } else {
-            "FAILED"
-        },
-        summary.passed,
-        summary.failed.len(),
-        start.elapsed().as_millis(),
-    );
+    summary.finish();
     core::future::pending::<()>().await;
 }

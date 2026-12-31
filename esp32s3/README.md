@@ -5,6 +5,7 @@ These programs run the driver with a real TCAN4550. They are not part of the pub
 | Program | What it does |
 |---|---|
 | `can_test` | Tests every feature of the driver. Ends with a line that starts with `test result` |
+| `can_pair` | Tests traffic between two boards that both run it. Ends with the same line |
 | `can_bench` | Measures the speed and the processor load, see the [results](../BENCHMARKS.md) |
 | `can_echo` | [`examples/esp32s3.rs`](../examples/esp32s3.rs): sends every received frame back with the next higher ID |
 
@@ -12,7 +13,32 @@ These programs run the driver with a real TCAN4550. They are not part of the pub
 four tests which disturb every other node, so disconnect everything from the bus first. `can_echo` does send.
 
 `can_test` also lets every SPI transaction fail in turn: while frames arrive, while configuring the device, and while it
-falls asleep and wakes up. It does not test bus-off, an undervoltage, waking up by the bus, or traffic with another node.
+falls asleep and wakes up. Building it with `CAN_TEST_LONG=1` adds the tests of the fail-safe, which take about 10
+minutes. It does not test an undervoltage.
+
+What the documents leave open, or describe differently, is tested as well, as the simulated device of the unit tests
+relies on it: what happens to an unread frame in an RX buffer, when a silent bus and a memory error are reported, and
+how long the device answers in sleep mode. Some of these tests fail if another node sends meanwhile.
+
+## Two boards
+
+`can_pair` needs two boards with CANH, CANL and GND connected, 120 ohm at both ends of the bus, and **nothing else on
+it**: some of its tests hold the bus dominant or use the wrong bit rate. The boards find each other in any order, start
+each test together, and exchange the results. Then they change roles and repeat all tests. That takes a little over a
+minute. Flash both, as a board only waits for the other one after a reset.
+
+It tests:
+
+- Every kind and length of frame, and arbitration between the two.
+- Bit rates from 125 kbps to 1 Mbps, and up to 8 Mbps for the data.
+- Nodes with other settings, nodes that only listen, and a node that joins later.
+- Waking up by the bus, falling asleep during traffic, and when a silent bus is reported.
+- Bus-off, and resets of one board while the other one sends.
+- Two errata of the CAN controller, of which one affects this device.
+- At the end, both boards sending as fast as they can. `CAN_PAIR_SECONDS=86400` when building makes that last a day
+  instead of 5 seconds, with a line in the log every minute.
+
+Both boards have the same CAN controller and the same driver, so a mistake that both make in the same way does not show.
 
 ## Running
 

@@ -25,6 +25,11 @@ test  = false
 
 [[bin]]
 bench = false
+name  = "can_pair"
+test  = false
+
+[[bin]]
+bench = false
 name  = "can_echo"
 path  = "../examples/esp32s3.rs"
 test  = false
