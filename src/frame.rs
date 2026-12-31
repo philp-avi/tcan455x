@@ -463,6 +463,15 @@ mod tests {
     }
 
     #[test]
+    fn largest_frames_are_possible() {
+        for id in [Id::Standard(0x7FF), Id::Extended(0x1FFF_FFFF)] {
+            assert_eq!(TxFrame::classic(id, &[1; 8]).unwrap().data(), [1; 8]);
+            assert_eq!(TxFrame::fd(id, &[1; 64], true).unwrap().data(), [1; 64]);
+            assert_eq!(TxFrame::remote(id, 8).unwrap().len(), 8);
+        }
+    }
+
+    #[test]
     fn invalid_frames_are_refused() {
         assert_eq!(TxFrame::classic(Id::Standard(0x800), &[]), None);
         assert_eq!(TxFrame::classic(Id::Extended(0x2000_0000), &[]), None);
@@ -471,7 +480,6 @@ mod tests {
         assert_eq!(TxFrame::remote(Id::Standard(1), 9), None);
     }
 
-    /// The example of UG 4.3.2, table 18.
     fn element(word0: u32, word1: u32, data_bytes: usize) -> Vec<u8> {
         let mut element = [word0.to_be_bytes(), word1.to_be_bytes()].concat();
         element.resize(8 + data_bytes, 0);
@@ -514,5 +522,91 @@ mod tests {
     #[test]
     fn invalid_id_has_a_description() {
         assert_eq!(std::format!("{InvalidId}"), "the CAN ID is out of range");
+    }
+
+    /// The element of UG 4.3.2 and 4.3.3, tables 18 and 19, whose first data byte is 0x11 and last one 0x77.
+    #[test]
+    fn user_guide_example_is_decoded_as_documented() {
+        let words = [0x5234_5678, 0x01B7_0000, 0x4433_2211, 0x0077_6655_u32];
+        let element: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
+        for source in [RxSource::Fifo1, RxSource::Buffer(2)] {
+            let frame = RxFrame::decode(source, &element);
+            assert_eq!(frame.source, source);
+            assert_eq!(frame.id, Id::Extended(0x1234_5678));
+            assert_eq!(frame.data(), [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]);
+            assert!(frame.fd && frame.bit_rate_switched);
+            // Forwarding it gives the element of table 17, apart from the event
+            let mut forwarded = [0; 72];
+            assert_eq!(TxFrame::from(&frame).encode(&mut forwarded), 16);
+            assert_eq!(forwarded[..4], element[..4]);
+            assert_eq!(forwarded[4..8], [0x00, 0x37, 0x00, 0x00]);
+            assert_eq!(forwarded[8..16], element[8..]);
+        }
+    }
+
+    /// Codes 9 to 15 stand for 12, 16, 20, 24, 32, 48 and 64 bytes in CAN FD, and for 8 in classic CAN.
+    #[test]
+    fn every_length_has_its_code() {
+        const LONG: [usize; 7] = [12, 16, 20, 24, 32, 48, 64];
+        for bytes in 0..=64 {
+            let frame = TxFrame::fd(Id::Standard(1), &[0xAA; 64][..bytes], false).unwrap();
+            let (code, length) = match LONG.iter().position(|&length| bytes <= length) {
+                Some(i) if bytes > 8 => (i + 9, LONG[i]),
+                _ => (bytes, bytes),
+            };
+            assert_eq!((frame.dlc(), frame.data().len()), (code, length));
+            assert_eq!(encode(&frame).1 >> 16 & 0xF, code as u32);
+            // Padded with zeros
+            assert!(frame.data()[..bytes].iter().all(|&byte| byte == 0xAA));
+            assert!(frame.data()[bytes..].iter().all(|&byte| byte == 0));
+        }
+        for code in 0..16 {
+            let length = |fd: u32| {
+                let element = element(0, fd << 21 | code << 16, 64);
+                RxFrame::decode(RxSource::Fifo0, &element).length
+            };
+            let code = code as usize;
+            assert_eq!(length(0), code.min(8));
+            assert_eq!(length(1), if code > 8 { LONG[code - 9] } else { code });
+        }
+    }
+
+    /// UG tables 13 and 15: every field on its own.
+    #[test]
+    fn every_flag_of_a_frame_has_its_bit() {
+        const ID: Id = Id::Standard(0);
+        let classic = TxFrame::classic(ID, &[]).unwrap();
+        assert_eq!(encode(&classic), (0, 0, 16));
+        assert_eq!(encode(&classic.clone().with_event(0)).1, 1 << 23);
+        assert_eq!(encode(&classic.with_event(0xA5)).1, 0xA5 << 24 | 1 << 23);
+        assert_eq!(encode(&TxFrame::remote(ID, 0).unwrap()).0, 1 << 29);
+        let fd = |brs| TxFrame::fd(ID, &[], brs).unwrap();
+        assert_eq!(encode(&fd(false)), (0, 1 << 21, 16));
+        assert_eq!(encode(&fd(true)), (0, 1 << 21 | 1 << 20, 16));
+        let passive = fd(false).with_error_passive_indicator();
+        assert_eq!(encode(&passive), (1 << 31, 1 << 21, 16));
+        let id = |id| encode(&TxFrame::classic(id, &[]).unwrap()).0;
+        assert_eq!(id(Id::Standard(0x7FF)), 0x1FFC_0000);
+        assert_eq!(id(Id::Extended(0)), 1 << 30);
+        assert_eq!(id(Id::Extended(0x1FFF_FFFF)), 0x5FFF_FFFF);
+
+        let decode = |word0, word1| RxFrame::decode(RxSource::Fifo0, &element(word0, word1, 8));
+        let none = decode(0, 0);
+        assert!(!none.remote && !none.fd && !none.bit_rate_switched && !none.error_passive);
+        assert_eq!((none.id, none.filter), (ID, Some(0)));
+        assert!(decode(1 << 31, 0).error_passive && decode(1 << 29, 0).remote);
+        assert!(decode(0, 1 << 21).fd && decode(0, 1 << 20).bit_rate_switched);
+        assert_eq!(decode(1 << 30 | 5, 0).id, Id::Extended(5));
+        assert_eq!(decode(0, 0x7F00_0000).filter, Some(127));
+        assert_eq!(decode(0, 0x8000_0000).filter, None);
+
+        let decode = |word0, word1| TxEvent::decode(&element(word0, word1, 0));
+        let none = decode(0, 1 << 22);
+        assert!(!none.remote && !none.fd && !none.bit_rate_switched && !none.error_passive);
+        assert!(decode(1 << 31, 0).error_passive && decode(1 << 29, 0).remote);
+        assert!(decode(0, 1 << 21).fd && decode(0, 1 << 20).bit_rate_switched);
+        assert!(decode(0, 2 << 22).despite_cancellation);
+        assert_eq!(decode(0, 15 << 16).length, 8); // A classic frame
+        assert_eq!(decode(0, 0xFF00_0000).marker, 255);
     }
 }

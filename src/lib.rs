@@ -18,6 +18,8 @@ extern crate std;
 mod logging;
 
 pub mod blocking;
+#[cfg(test)]
+mod chip_tests;
 pub mod config;
 mod controller;
 mod device;

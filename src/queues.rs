@@ -472,14 +472,19 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, rc::Rc, vec, vec::Vec};
+    use core::task::{Context, Waker};
+    use std::{cell::Cell, rc::Rc, sync::Arc, task::Wake, vec, vec::Vec};
 
     use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, NoopRawMutex};
     use embedded_hal::digital::ErrorType;
 
     use super::*;
     use crate::{
-        config::{DataSize, Operation, RxFifo, Timeout, TimeoutSource, TxBuffers, TxOrder},
+        config::{
+            DataSize, Operation, RxBuffers, RxFifo, Timeout, TimeoutSource, TxBuffers, TxOrder,
+            Unmatched,
+        },
+        filter::StandardFilter,
         frame::Id,
         regs,
         sim::{BusFrame, Sim, poll_times, yield_now},
@@ -568,6 +573,7 @@ mod tests {
         async fn pass_time(&self, ms: u64) {
             for _ in 0..ms.div_ceil(50) {
                 self.time.0.set(self.time.0.get() + 50);
+                self.sim.pass_time(50);
                 self.settle().await;
             }
         }
@@ -762,6 +768,28 @@ mod tests {
         }
     }
 
+    /// Without time passing, as waiting for the next regular check would delay them.
+    #[test]
+    fn frames_in_rx_buffers_wait_in_the_device_when_the_queue_is_full() {
+        let mut config = CONFIG;
+        config.standard_filters = const { &[StandardFilter::to_buffer(0x123, 1)] };
+        config.rx_buffers = RxBuffers {
+            count: 2,
+            data_size: DataSize::Bytes8,
+        };
+        run(config, async |mut bench| {
+            for i in 0..4 {
+                bench.sim.receive(0x700, &[i]);
+                bench.settle().await;
+            }
+            bench.sim.receive(0x123, &[4]);
+            bench.settle().await;
+            assert_eq!(bench.take_received(), [0, 1, 2, 3]);
+            bench.settle().await;
+            assert_eq!(bench.take_received(), [4]);
+        });
+    }
+
     /// Reading the frames comes before the transactions for sending, or the third one is lost.
     #[test]
     fn receiving_comes_before_sending() {
@@ -811,7 +839,16 @@ mod tests {
     fn frames_that_arrive_while_reading_are_not_left_in_the_fifo() {
         let mut config = CONFIG;
         config.rx_fifo0.watermark = 3;
-        for delay in 1..6 {
+        let other_fifo = Config {
+            rx_fifo0: CONFIG.rx_fifo0,
+            rx_fifo1: config.rx_fifo0,
+            unmatched_standard: Unmatched::StoreInFifo1,
+            ..CONFIG
+        };
+        for (config, delay) in [config, other_fifo]
+            .into_iter()
+            .flat_map(|config| (1..6).map(move |delay| (config, delay)))
+        {
             run(config, async |mut bench| {
                 (0..3).for_each(|_| bench.sim.receive(0x700, &[0]));
                 let late = BusFrame::classic(Id::Standard(0x700), &[0]);
@@ -988,6 +1025,64 @@ mod tests {
         let run = runner.run_until(sender.wait_until_on_bus(), &mut on_event);
         poll_times(run, 10_000).expect("it is on the bus");
         assert_eq!(sender.try_send(frame(1)), Ok(()));
+    }
+
+    /// They may be other tasks, which only run when woken.
+    #[test]
+    fn tasks_that_wait_for_the_bus_are_woken() {
+        #[derive(Default)]
+        struct Woken(AtomicBool);
+        impl Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let sim = Sim::new();
+        let mut queues = Queues::<NoopRawMutex, 4, 4>::new();
+        let driver = sim.async_driver(CONFIG.validated());
+        let timer = Time(Rc::new(Cell::new(0)));
+        let (mut runner, sender, _) = split(driver, &mut queues, Pin(sim.clone()), timer, || 0);
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(woken.clone());
+        let mut waiting = pin!(sender.wait_until_on_bus());
+        let is_ready = |waiting: core::pin::Pin<&mut _>| {
+            Future::poll(waiting, &mut Context::from_waker(&waker)).is_ready()
+        };
+        assert!(!is_ready(waiting.as_mut()));
+
+        let mut on_event = |_: Event<'_>| {};
+        for wanted in [false, true] {
+            poll_times(runner.controller().set_bus_wanted(wanted), 100).unwrap();
+            assert!(poll_times(runner.run(&mut on_event), 10_000).is_none());
+            assert_eq!(woken.0.load(Ordering::Relaxed), wanted);
+        }
+        assert!(is_ready(waiting.as_mut()));
+    }
+
+    /// Stopping the runner is the only way to use the controller, so this must not disturb the device.
+    #[test]
+    fn running_again_does_not_configure_the_device_again() {
+        let sim = Sim::new();
+        let mut queues = Queues::<NoopRawMutex, 4, 4>::new();
+        let driver = sim.async_driver(CONFIG.validated());
+        let timer = Time(Rc::new(Cell::new(0)));
+        let (mut runner, _, _) = split(driver, &mut queues, Pin(sim.clone()), timer, || 0);
+        let mut on_event = |_: Event<'_>| {};
+        for _ in 0..3 {
+            assert!(poll_times(runner.run(&mut on_event), 10_000).is_none());
+            assert_eq!(sim.resets(), 1);
+        }
+        assert_eq!(poll_times(runner.controller().sleep(), 1000), Some(true));
+        assert!(poll_times(runner.run(&mut on_event), 10_000).is_none());
+        assert!(sim.is_asleep());
+
+        // Not at once after a failure either
+        let resets = sim.resets();
+        sim.set_unpowered(Some(0xFF));
+        assert!(poll_times(runner.controller().wake(), 10_000).is_some());
+        assert!(poll_times(runner.run(&mut on_event), 10_000).is_none());
+        assert_eq!(sim.resets(), resets + 1);
     }
 
     #[test]

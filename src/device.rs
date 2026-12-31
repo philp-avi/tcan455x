@@ -426,7 +426,9 @@ where
     ///
     /// # Errors
     ///
-    /// [`Error::ModeRefused`] if the device does not get there within about 2 ms.
+    /// [`Error::ModeRefused`] if the device does not get there within about 2 ms. It does not enter normal mode during a
+    /// thermal shutdown, nor after an undervoltage until its flag is cleared, for example with
+    /// [`take_device_interrupts`](Self::take_device_interrupts) (DS 8.4.1).
     pub async fn set_mode(&mut self, mode: Mode) -> Result<(), Error<SPI::Error>> {
         let bits = match mode {
             Mode::Sleep => return self.sleep().await,
@@ -448,12 +450,16 @@ where
     /// WAKE pin or [`configure`](Self::configure), which resets it. INH goes off, which may cut the supply of the
     /// microcontroller.
     ///
-    /// This resets and configures the device first. Otherwise, if it has been in normal mode since the last reset, it
-    /// keeps its registers and SPI on in sleep mode, unlike what DS 8.4.3 describes.
+    /// This resets and configures the device first. Otherwise, if it has been in normal mode, it still answers until
+    /// the bus has been silent for about a second (DS figure 17).
+    ///
+    /// While other nodes are sending, the next frame wakes the device again at once. This succeeds nevertheless. The
+    /// device is then in standby, with [`DeviceInterrupts::CAN_WAKE`] set, as after a later wake-up.
     ///
     /// # Errors
     ///
-    /// Those of [`configure`](Self::configure), and [`Error::ModeRefused`] if the device still answers afterwards.
+    /// Those of [`configure`](Self::configure), and [`Error::ModeRefused`] if the device still answers afterwards without
+    /// having been woken.
     pub async fn sleep(&mut self) -> Result<(), Error<SPI::Error>> {
         self.cancel_transmissions().await?;
         let scratch_pad = self.scratch_pad().await?;
@@ -475,7 +481,13 @@ where
                 return Ok(());
             }
         }
-        Err(Error::ModeRefused)
+        // It may have been woken again before that was noticed. The flags stay set, to be read by the application.
+        let flags = DeviceInterrupts::from_bits(self.read(regs::DEV_IR).await?);
+        if flags.intersects(wake) {
+            Ok(())
+        } else {
+            Err(Error::ModeRefused)
+        }
     }
 
     /// Whether the device returns its ID. It does not when it is unpowered or in sleep mode.
@@ -923,7 +935,8 @@ where
         let address = regs::MRAM + self.config.layout().rx_buffers + u16::from(index) * bytes;
         let element = self.read_buffer(address, bytes.into()).await?;
         on_frame(&RxFrame::decode(RxSource::Buffer(index), element));
-        // The device does not overwrite the frame until this. If it is interrupted, the frame is read again.
+        // Last, as in UG table 19: if this is interrupted, the frame is read again. The device does not overwrite the
+        // frame until this, unlike what UG 4.2.6 says.
         self.write(register, bit).await?;
         Ok(1)
     }
@@ -1355,29 +1368,17 @@ mod tests {
 
     use super::*;
     use crate::{
-        blocking::Tcan455x,
         config::{
             DataSize, Operation, Pins, RxBuffers, RxFifo, Timeout, TxBuffers, TxEvents, Watchdog,
             WatchdogAction, WatchdogTimeout,
         },
         filter::{Action, ExtendedFilter, StandardFilter},
         frame::Id,
-        sim::{BusFrame, CONFIG, Sim, SimDelay, SimError, SimReset, SimSpi, poll_times},
+        sim::{BusFrame, CONFIG, Driver, Sim, SimError, on_bus, poll_times},
         status::HighPriorityStorage,
     };
 
-    type Driver = Tcan455x<SimSpi, SimReset, SimDelay>;
-
     const STANDARD: Id = Id::Standard(0x700);
-
-    /// A configured device in normal mode.
-    fn on_bus(config: Config) -> (Sim, Driver) {
-        let sim = Sim::new();
-        let mut tcan = sim.driver_with(config);
-        tcan.configure().unwrap();
-        tcan.set_mode(Mode::Normal).unwrap();
-        (sim, tcan)
-    }
 
     fn classic(id: Id, data: &[u8]) -> TxFrame {
         TxFrame::classic(id, data).unwrap()
@@ -1420,7 +1421,7 @@ mod tests {
             (0x1058, 0),           // ILS
             (0x105C, 0x0000_0001), // ILE
             (0x10E0, 0x0000_0003), // TXBTIE
-            (0x0830, 0x0069_0000), // Device interrupt enable
+            (0x0830, 0xFFFF_3AFF), // Device interrupt enable. The reserved bits read 1
             (0x8000, 0x8F08_07FF), // Filter for 0x708
             (0x8004, 0x8F58_07FF), // Filter for 0x758
             (0x0800, 0xC808_0460), // Modes: standby, watchdog off
@@ -1429,7 +1430,8 @@ mod tests {
             assert_eq!(sim.reg(register), value, "register {register:#06X}");
         }
         assert_eq!(sim.corrupted_words(), 0); // All of the message RAM was written
-        assert_eq!(sim.reg(regs::CCCR), 0x0350); // FDOE, BRSE, DAR; locked. CSR reads 1 in standby
+        // FDOE, BRSE, DAR; locked. CSR, CSA and INIT read 1 in standby (DS table 31)
+        assert_eq!(sim.reg(0x1018), 0x0359);
         assert_eq!(sim.driver().mode().unwrap(), Mode::Standby);
     }
 
@@ -1463,8 +1465,8 @@ mod tests {
         for (register, value) in [
             (0x0010, 0x0001_0000), // SPI error mask
             (0x0804, 5),
-            (0x0830, 0x0069_0400), // Only the maskable ones
-            (0x1010, 0x0000_0010), // Loopback
+            (0x0830, 0xFFFF_3EFF), // Only the maskable ones
+            (0x1010, 0x0000_0090), // Loopback. The highest bit is the recessive bus
             (0x1014, 0x0000_0055),
             (0x1020, 0x0000_0002),
             (0x1028, 0x03E8_0001),
@@ -1490,7 +1492,10 @@ mod tests {
 
     #[test]
     fn received_frame_is_decoded_and_acknowledged() {
-        let (sim, mut tcan) = on_bus(CONFIG);
+        let (sim, mut tcan) = on_bus(Config {
+            timestamps: Timestamps::BitTimes,
+            ..CONFIG
+        });
         assert_eq!(tcan.receive(RxSource::Fifo0).unwrap(), None);
 
         sim.set_timestamp(0x1234);
@@ -1527,6 +1532,16 @@ mod tests {
         let (sim, mut tcan) = on_bus(CONFIG);
         sim.set_unpowered(Some(0xFF));
         assert_eq!(tcan.receive(RxSource::Fifo0), Err(Error::BadFifoStatus));
+
+        // Only the fill level or the get index is wrong (DS table 56), so the configuration still matches
+        for (mask, value) in [(0x7F, 0x7F), (0x3F << 8, 0x3F << 8)] {
+            let (sim, mut tcan) = on_bus(CONFIG);
+            sim.receive(0x708, &[1]);
+            sim.set_stuck(regs::RXF0S, mask, value);
+            assert_eq!(tcan.receive(RxSource::Fifo0), Err(Error::BadFifoStatus));
+            sim.set_stuck(regs::RXF0S, 0, 0);
+            assert!(tcan.receive(RxSource::Fifo0).unwrap().is_some());
+        }
     }
 
     /// With 4 elements of 72 bytes.
@@ -1565,6 +1580,60 @@ mod tests {
                 assert_eq!(tcan.receive(RxSource::Fifo0).unwrap(), None);
             }
         }
+    }
+
+    /// With everything full, and buffers that hold a whole number of elements or not.
+    #[test]
+    fn transfers_are_split_to_fit_in_any_buffer() {
+        fn check<const N: usize>() {
+            for (data_size, bytes, received, sent) in [
+                (DataSize::Bytes64, 64, 14, 14),
+                (DataSize::Bytes8, 8, 64, 32),
+            ] {
+                let sim = Sim::new();
+                let config = Config {
+                    rx_fifo0: RxFifo::new(received, data_size),
+                    tx_buffers: TxBuffers {
+                        dedicated: 0,
+                        shared: sent,
+                        order: TxOrder::Fifo,
+                        data_size,
+                    },
+                    ..Config::DEFAULT
+                };
+                let mut tcan = sim.driver_with(config).with_buffer::<N>();
+                tcan.configure().unwrap();
+                tcan.set_mode(Mode::Normal).unwrap();
+
+                let data = |i: u8| vec![i; bytes];
+                (0..received).for_each(|i| sim.receive_frame(&BusFrame::fd(STANDARD, &data(i))));
+                let mut next = 0;
+                let result = tcan.receive_all(RxSource::Fifo0, &mut |frame| {
+                    assert_eq!(frame.data(), data(next), "{N}");
+                    next += 1;
+                });
+                assert_eq!(result, Ok(received.into()));
+
+                let frames: Vec<_> = (0..sent)
+                    .map(|i| TxFrame::fd(STANDARD, &data(i), true).unwrap())
+                    .collect();
+                assert_eq!(tcan.queue_all(&frames), Ok(sent.into()));
+                let on_bus = sim.sent();
+                assert!(
+                    (0..sent).map(data).eq(on_bus.into_iter().map(|f| f.data)),
+                    "{N}"
+                );
+            }
+        }
+        check::<76>();
+        check::<80>();
+        check::<140>();
+        check::<144>();
+        check::<148>();
+        check::<{ DEFAULT_BUFFER_BYTES }>();
+        check::<1008>();
+        check::<1012>();
+        check::<{ MAX_BUFFER_BYTES }>();
     }
 
     #[test]
@@ -1733,6 +1802,7 @@ mod tests {
             let sim = Sim::new();
             let mut tcan = sim.async_driver(COALESCED);
             tcan.configure().unwrap_now();
+            tcan.set_mode(Mode::Normal).unwrap_now();
             sim.receive(0x700, &[]);
             for i in 1..40 {
                 sim.receive_after(i, BusFrame::classic(STANDARD, &[]));
@@ -1778,6 +1848,7 @@ mod tests {
                 ..Config::DEFAULT
             });
             tcan.configure().unwrap_now();
+            tcan.set_mode(Mode::Normal).unwrap_now();
             let mut received = vec![];
             let mut store = |frame: &RxFrame| received.push(frame.data()[0]);
             sim.receive(0x700, &[1]);
@@ -1809,10 +1880,12 @@ mod tests {
             let sim = Sim::new();
             let mut tcan = sim.async_driver(FD_CONFIG);
             tcan.configure().unwrap_now();
+            tcan.set_mode(Mode::Normal).unwrap_now();
             (0..3).for_each(|i| sim.receive(0x700, &[i]));
             let _ = poll_times(tcan.receive_all(RxSource::Fifo0, &mut |_| {}), polls);
 
             tcan.configure().unwrap_now();
+            tcan.set_mode(Mode::Normal).unwrap_now();
             (3..6).for_each(|i| sim.receive(0x700, &[i]));
             let mut received = vec![];
             let mut store = |frame: &RxFrame| received.push(frame.data()[0]);
@@ -2188,7 +2261,10 @@ mod tests {
 
     #[test]
     fn events_record_sent_frames() {
-        let (sim, mut tcan) = on_bus(FULL);
+        let (sim, mut tcan) = on_bus(Config {
+            timestamps: Timestamps::BitTimes,
+            ..FULL
+        });
         assert_eq!(tcan.take_tx_event(), Ok(None));
         sim.set_timestamp(77);
         let id = Id::Extended(5);
@@ -2239,7 +2315,7 @@ mod tests {
         let sim = Sim::new();
         let mut tcan = sim.driver();
         tcan.configure().unwrap();
-        sim.set_refuse_normal(true);
+        sim.set_hot(true);
         assert_eq!(tcan.set_mode(Mode::Normal), Err(Error::ModeRefused));
     }
 
@@ -2253,10 +2329,31 @@ mod tests {
 
         sim.wake(true);
         let (flags, _) = tcan.take_device_interrupts().unwrap();
-        assert_eq!(flags, DeviceInterrupts::CAN_WAKE);
+        assert_eq!(
+            flags,
+            DeviceInterrupts::CAN_WAKE | DeviceInterrupts::WAKE_REQUEST
+        );
         assert!(!tcan.is_configured().unwrap());
         tcan.configure().unwrap();
         assert!(tcan.is_configured().unwrap());
+    }
+
+    /// The device has slept, although it answers all the time.
+    #[test]
+    fn being_woken_while_falling_asleep_is_not_an_error() {
+        for (by_bus, flag) in [
+            (true, DeviceInterrupts::CAN_WAKE),
+            (false, DeviceInterrupts::LOCAL_WAKE),
+        ] {
+            let (sim, mut tcan) = on_bus(CONFIG);
+            sim.set_wake_at_once(by_bus);
+            tcan.sleep().unwrap();
+            assert!(!sim.is_asleep() && sim.interrupt_asserted());
+            assert_eq!(tcan.mode(), Ok(Mode::Standby));
+            assert!(!tcan.is_configured().unwrap());
+            let (flags, _) = tcan.take_device_interrupts().unwrap();
+            assert_eq!(flags, flag | DeviceInterrupts::WAKE_REQUEST);
+        }
     }
 
     #[test]
@@ -2283,7 +2380,7 @@ mod tests {
         assert_eq!((sim.watchdog_feeds(), sim.reg(regs::MODES)), (1, before));
 
         // The bit reads 1 after a timeout. Other changes must not write it back
-        sim.watchdog_timeout();
+        sim.pass_time(60);
         tcan.set_mode(Mode::Normal).unwrap();
         assert_eq!(sim.watchdog_feeds(), 1);
     }
@@ -2352,7 +2449,10 @@ mod tests {
         let (sim, mut tcan) = on_bus(CONFIG);
         sim.spi_error();
         let (flags, errors) = tcan.take_device_interrupts().unwrap();
-        assert_eq!(flags, DeviceInterrupts::SPI_ERROR);
+        assert_eq!(
+            flags,
+            DeviceInterrupts::SPI_ERROR | DeviceInterrupts::GLOBAL_ERROR
+        );
         assert_eq!(
             errors,
             SpiErrors::NOT_BYTE_ALIGNED | SpiErrors::READ_UNDERFLOW
@@ -2550,7 +2650,10 @@ mod tests {
             let second = tcan.take_device_interrupts().unwrap();
             assert_eq!(
                 first.0 | second.0,
-                DeviceInterrupts::UNDERVOLTAGE_VSUP | DeviceInterrupts::SPI_ERROR
+                DeviceInterrupts::UNDERVOLTAGE_VSUP
+                    | DeviceInterrupts::SPI_ERROR
+                    | DeviceInterrupts::VTWD
+                    | DeviceInterrupts::GLOBAL_ERROR
             );
             let errors = SpiErrors::NOT_BYTE_ALIGNED | SpiErrors::READ_UNDERFLOW;
             assert_eq!(first.1 | second.1, errors, "transaction {n}");
@@ -2650,10 +2753,33 @@ mod tests {
 
     #[test]
     fn refused_sleep_is_reported() {
-        let (sim, mut tcan) = on_bus(CONFIG);
-        sim.set_refuse_sleep(true);
-        assert_eq!(tcan.sleep(), Err(Error::ModeRefused));
-        assert!(!sim.is_asleep());
+        let mut durations = [false, true].map(|refuse| {
+            let (sim, mut tcan) = on_bus(CONFIG);
+            sim.set_refuse_sleep(refuse);
+            let start = sim.now_us();
+            let expected = if refuse {
+                Err(Error::ModeRefused)
+            } else {
+                Ok(())
+            };
+            assert_eq!(tcan.sleep(), expected);
+            assert_eq!(sim.is_asleep(), !refuse);
+            sim.now_us() - start
+        });
+        durations[1] -= durations[0];
+        assert!((1000..4000).contains(&durations[1]), "{durations:?} us");
+    }
+
+    /// DS table 31: CSR reads as 1 in standby mode and must never be written as 1, which the simulated device checks.
+    #[test]
+    fn restricted_operation_can_be_left_in_standby() {
+        let sim = Sim::new();
+        let mut tcan = sim.async_driver(CONFIG);
+        tcan.configure().unwrap_now();
+        sim.ram_access_failure();
+        assert_ne!(sim.reg(regs::CCCR) & cccr::CSR, 0);
+        assert!(tcan.leave_restricted_operation().unwrap_now());
+        assert_eq!(sim.reg(regs::CCCR) & cccr::ASM, 0);
     }
 
     #[test]

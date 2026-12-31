@@ -342,4 +342,69 @@ mod tests {
             assert_eq!(status.storage, storage);
         }
     }
+
+    /// DS table 39: every bit on its own.
+    #[test]
+    fn every_protocol_status_bit_is_decoded() {
+        let none = ProtocolStatus {
+            last_error: BusError::None,
+            last_data_error: BusError::None,
+            activity: Activity::Synchronizing,
+            error_passive: false,
+            error_warning: false,
+            bus_off: false,
+            received_fd: false,
+            received_bit_rate_switched: false,
+            received_error_passive: false,
+            protocol_exception: false,
+            delay_compensation: 0,
+        };
+        assert_eq!(ProtocolStatus::decode(0), none);
+        type Set = fn(&mut ProtocolStatus);
+        let bits: [(u32, Set); 8] = [
+            (5, |status| status.error_passive = true),
+            (6, |status| status.error_warning = true),
+            (7, |status| status.bus_off = true),
+            (11, |status| status.received_error_passive = true),
+            (12, |status| status.received_bit_rate_switched = true),
+            (13, |status| status.received_fd = true),
+            (14, |status| status.protocol_exception = true),
+            (22, |status| status.delay_compensation = 64),
+        ];
+        for (bit, set) in bits {
+            let mut expected = none;
+            set(&mut expected);
+            assert_eq!(ProtocolStatus::decode(1 << bit), expected, "bit {bit}");
+        }
+    }
+
+    /// DS tables 12 and 25.
+    #[test]
+    fn revision_is_decoded() {
+        assert_eq!(
+            Revision::decode(0x0711_0201, 0x3238_0608),
+            Revision {
+                spi: 7,
+                major: 2,
+                minor: 1,
+                core: 0x3238_0608
+            }
+        );
+    }
+
+    /// DS table 38: the bit next to the receive error counter is not a part of it.
+    #[test]
+    fn passive_receive_counter_is_a_flag() {
+        let counters = ErrorCounters::decode(0x00FF_8000);
+        assert_eq!((counters.receive, counters.receive_passive), (0, true));
+        assert_eq!((counters.transmit, counters.logged), (0, 255));
+        assert!(!ErrorCounters::decode(0x0000_7FFF).receive_passive);
+    }
+
+    /// DS table 15, bits 21 and 0.
+    #[test]
+    fn pin_tests_are_encoded() {
+        assert_eq!(PinTest::Transceiver.bits(), 0x0020_0000);
+        assert_eq!(PinTest::Controller.bits(), 0x0020_0001);
+    }
 }

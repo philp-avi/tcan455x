@@ -294,3 +294,26 @@ where
         pub fn service(&mut self, now_ms: u64, interrupt_asserted: &mut impl FnMut() -> bool, on_event: &mut impl FnMut(Event<'_>)) -> bool;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use embedded_hal_async::delay::DelayNs as AsyncDelayNs;
+
+    use super::*;
+
+    #[test]
+    fn delays_in_every_unit_are_passed_on() {
+        struct Total(u64);
+        impl DelayNs for Total {
+            fn delay_ns(&mut self, ns: u32) {
+                self.0 += u64::from(ns);
+            }
+        }
+
+        let mut delay = Blocking(Total(0));
+        run(AsyncDelayNs::delay_ns(&mut delay, 5));
+        run(AsyncDelayNs::delay_us(&mut delay, 6));
+        run(AsyncDelayNs::delay_ms(&mut delay, 7));
+        assert_eq!(delay.0.0, 7_006_005);
+    }
+}

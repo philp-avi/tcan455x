@@ -120,8 +120,9 @@ macro_rules! filter {
                 Self::new(MASK, action, id, mask)
             }
 
-            /// Store the frames with this ID in an RX buffer, overwriting the previous one. The buffer has to be one of
-            /// [`Config::rx_buffers`](crate::Config::rx_buffers).
+            /// Store the frames with this ID in an RX buffer. While that has a frame that has not been read yet, this
+            /// filter matches no other frame, so the next one goes on to the filters after this. The buffer has to be
+            /// one of [`Config::rx_buffers`](crate::Config::rx_buffers).
             ///
             /// # Panics
             ///
@@ -258,5 +259,81 @@ mod tests {
     #[should_panic(expected = "out of range")]
     fn out_of_range_id_is_refused() {
         StandardFilter::exact(0x800, Action::Reject);
+    }
+
+    /// UG tables 9, 11 and 12: every code, for both ID types.
+    #[test]
+    fn every_action_and_type_has_its_code() {
+        for (action, code) in [
+            (Action::Disabled, 0),
+            (Action::StoreInFifo0, 1),
+            (Action::StoreInFifo1, 2),
+            (Action::Reject, 3),
+            (Action::HighPriority, 4),
+            (Action::HighPriorityInFifo0, 5),
+            (Action::HighPriorityInFifo1, 6),
+        ] {
+            let filter = StandardFilter::range(0, 0, action);
+            assert_eq!(filter.encode(), code << 27, "{action:?}");
+            let filter = ExtendedFilter::range(0, 0, action);
+            assert_eq!(filter.encode(), [code << 29, 0], "{action:?}");
+            let needs = filter.needs();
+            assert_eq!((needs.fifo0, needs.fifo1), (code % 4 == 1, code % 4 == 2));
+            assert_eq!(needs.buffer, None);
+        }
+        for (message, code) in [
+            (DebugMessage::A, 0b01),
+            (DebugMessage::B, 0b10),
+            (DebugMessage::C, 0b11),
+        ] {
+            let filter = StandardFilter::to_debug_buffer(0, message, 63);
+            assert_eq!(filter.encode(), 7 << 27 | code << 9 | 63);
+            assert_eq!(filter.needs().buffer, Some(63));
+            let filter = ExtendedFilter::to_debug_buffer(0, message, 63);
+            assert_eq!(filter.encode(), [7 << 29, code << 9 | 63]);
+            assert_eq!(filter.needs().buffer, Some(63));
+        }
+    }
+
+    #[test]
+    fn impossible_filters_are_refused() {
+        const LAST: u16 = 0x7FF;
+        const LAST_EXTENDED: u32 = 0x1FFF_FFFF;
+        let action = Action::Reject;
+        StandardFilter::range(LAST, LAST, action);
+        ExtendedFilter::range_unmasked(LAST_EXTENDED, LAST_EXTENDED, action);
+        let refused: [(&str, fn()); 9] = [
+            ("filter ID", || {
+                StandardFilter::either(1, LAST + 1, Action::Reject);
+            }),
+            ("filter ID", || {
+                StandardFilter::mask(1, LAST + 1, Action::Reject);
+            }),
+            ("filter ID", || {
+                ExtendedFilter::exact(LAST_EXTENDED + 1, Action::Reject);
+            }),
+            ("filter ID", || {
+                ExtendedFilter::range_unmasked(1, LAST_EXTENDED + 1, Action::Reject);
+            }),
+            ("reversed", || {
+                StandardFilter::range(2, 1, Action::Reject);
+            }),
+            ("reversed", || {
+                ExtendedFilter::range(2, 1, Action::Reject);
+            }),
+            ("reversed", || {
+                ExtendedFilter::range_unmasked(2, 1, Action::Reject);
+            }),
+            ("or buffer", || {
+                StandardFilter::to_buffer(1, 64);
+            }),
+            ("or buffer", || {
+                StandardFilter::to_buffer(LAST + 1, 0);
+            }),
+        ];
+        for (reason, filter) in refused {
+            let error = std::panic::catch_unwind(filter).expect_err(reason);
+            assert!(error.downcast_ref::<&str>().unwrap().contains(reason));
+        }
     }
 }

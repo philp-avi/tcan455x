@@ -267,4 +267,116 @@ mod tests {
         assert_eq!(format!("{:?}", DeviceInterrupts::NONE), "NONE");
         assert_eq!(format!("{:?}", SpiErrors::INTERNAL_READ), "INTERNAL_READ");
     }
+
+    /// DS table 42, and 43 to 45 for enabling them and choosing the line.
+    #[test]
+    fn can_interrupts_are_those_of_the_datasheet() {
+        let expected = [
+            ("RF0N", 0, CanInterrupts::RX_FIFO0_NEW),
+            ("RF0W", 1, CanInterrupts::RX_FIFO0_WATERMARK),
+            ("RF0F", 2, CanInterrupts::RX_FIFO0_FULL),
+            ("RF0L", 3, CanInterrupts::RX_FIFO0_LOST),
+            ("RF1N", 4, CanInterrupts::RX_FIFO1_NEW),
+            ("RF1W", 5, CanInterrupts::RX_FIFO1_WATERMARK),
+            ("RF1F", 6, CanInterrupts::RX_FIFO1_FULL),
+            ("RF1L", 7, CanInterrupts::RX_FIFO1_LOST),
+            ("HPM", 8, CanInterrupts::HIGH_PRIORITY),
+            ("TC", 9, CanInterrupts::TX_COMPLETE),
+            ("TCF", 10, CanInterrupts::TX_CANCELLED),
+            ("TFE", 11, CanInterrupts::TX_FIFO_EMPTY),
+            ("TEFN", 12, CanInterrupts::TX_EVENT_NEW),
+            ("TEFW", 13, CanInterrupts::TX_EVENT_WATERMARK),
+            ("TEFF", 14, CanInterrupts::TX_EVENT_FULL),
+            ("TEFL", 15, CanInterrupts::TX_EVENT_LOST),
+            ("TSW", 16, CanInterrupts::TIMESTAMP_WRAPPED),
+            ("MRAF", 17, CanInterrupts::RAM_ACCESS_FAILURE),
+            ("TOO", 18, CanInterrupts::TIMEOUT),
+            ("DRX", 19, CanInterrupts::RX_BUFFER_NEW),
+            ("BEC", 20, CanInterrupts::RAM_ERROR_CORRECTED),
+            ("BEU", 21, CanInterrupts::RAM_ERROR_UNCORRECTED),
+            ("ELO", 22, CanInterrupts::ERROR_LOG_OVERFLOW),
+            ("EP", 23, CanInterrupts::ERROR_PASSIVE),
+            ("EW", 24, CanInterrupts::ERROR_WARNING),
+            ("BO", 25, CanInterrupts::BUS_OFF),
+            ("WDI", 26, CanInterrupts::RAM_WATCHDOG),
+            ("PEA", 27, CanInterrupts::PROTOCOL_ERROR_ARBITRATION),
+            ("PED", 28, CanInterrupts::PROTOCOL_ERROR_DATA),
+            ("ARA", 29, CanInterrupts::RESERVED_ADDRESS),
+        ];
+        for (symbol, bit, flag) in expected {
+            assert_eq!(flag.bits(), 1 << bit, "{symbol}");
+        }
+        assert_eq!(CanInterrupts::NAMES.len(), expected.len());
+    }
+
+    /// DS tables 19 and 21.
+    #[test]
+    fn device_interrupts_are_those_of_the_datasheet() {
+        let expected = [
+            ("VTWD", 0, DeviceInterrupts::VTWD),
+            ("M_CAN_INT", 1, DeviceInterrupts::CAN_CONTROLLER),
+            ("SPIERR", 3, DeviceInterrupts::SPI_ERROR),
+            ("CANERR", 5, DeviceInterrupts::CAN_ERROR),
+            ("WKRQ", 6, DeviceInterrupts::WAKE_REQUEST),
+            ("GLOBALERR", 7, DeviceInterrupts::GLOBAL_ERROR),
+            ("CANDOM", 8, DeviceInterrupts::CAN_STUCK_DOMINANT),
+            ("CANSLNT", 10, DeviceInterrupts::CAN_SILENT),
+            ("WKERR", 13, DeviceInterrupts::WAKE_ERROR),
+            ("LWU", 14, DeviceInterrupts::LOCAL_WAKE),
+            ("CANINT", 15, DeviceInterrupts::CAN_WAKE),
+            ("ECCERR", 16, DeviceInterrupts::RAM_ERROR_UNCORRECTED),
+            ("WDTO", 18, DeviceInterrupts::WATCHDOG_TIMEOUT),
+            ("TSD", 19, DeviceInterrupts::THERMAL_SHUTDOWN),
+            ("PWRON", 20, DeviceInterrupts::POWER_ON),
+            ("UVIO", 21, DeviceInterrupts::UNDERVOLTAGE_VIO),
+            ("UVSUP", 22, DeviceInterrupts::UNDERVOLTAGE_VSUP),
+            ("SMS", 23, DeviceInterrupts::FAULT_SLEEP),
+            ("CANBUSNOM", 31, DeviceInterrupts::CAN_BUS_NORMAL),
+        ];
+        for (symbol, bit, flag) in expected {
+            assert_eq!(flag.bits(), 1 << bit, "{symbol}");
+        }
+        assert_eq!(DeviceInterrupts::NAMES.len(), expected.len());
+        // UVSUP, UVIO, TSD, ECCERR, CANINT, LWU, CANSLNT and CANDOM
+        assert_eq!(DeviceInterrupts::MASKABLE.bits(), 0x0069_C500);
+    }
+
+    /// DS table 13.
+    #[test]
+    fn spi_errors_are_those_of_the_datasheet() {
+        let expected = [
+            ("Read_underflow", 16, SpiErrors::READ_UNDERFLOW),
+            ("Read_overflow", 17, SpiErrors::READ_OVERFLOW),
+            ("Write_underflow", 18, SpiErrors::WRITE_UNDERFLOW),
+            ("Write_overflow", 19, SpiErrors::WRITE_OVERFLOW),
+            ("Invalid_command", 20, SpiErrors::INVALID_COMMAND),
+            ("SPI_end_error", 21, SpiErrors::NOT_BYTE_ALIGNED),
+            ("Write_fifo_overflow", 24, SpiErrors::WRITE_FIFO_OVERFLOW),
+            ("Read_fifo_empty", 25, SpiErrors::READ_FIFO_EMPTY),
+            ("Read_fifo_underflow", 26, SpiErrors::READ_FIFO_UNDERFLOW),
+            ("Internal_error_log", 27, SpiErrors::INTERNAL_LOG_WRITE),
+            ("Internal_write_error", 28, SpiErrors::INTERNAL_WRITE),
+            ("Internal_read_error", 29, SpiErrors::INTERNAL_READ),
+        ];
+        let mut all = 0;
+        for (symbol, bit, flag) in expected {
+            assert_eq!(flag.bits(), 1 << bit, "{symbol}");
+            all |= flag.bits();
+        }
+        assert_eq!(SpiErrors::ALL.bits(), all);
+        assert_eq!(SpiErrors::NAMES.len(), expected.len());
+    }
+
+    #[test]
+    fn sets_can_be_combined() {
+        let (new, full) = (CanInterrupts::RX_FIFO0_NEW, CanInterrupts::RX_FIFO0_FULL);
+        let both = new | full;
+        assert_eq!(both, new.union(full));
+        assert_eq!(both.bits(), 0b101);
+        assert_eq!(CanInterrupts::from_bits(0b101), both);
+        assert!(both.intersects(new) && !new.intersects(full));
+        assert_eq!(both.intersection(full), full);
+        assert_eq!(both.without(full), new);
+        assert!(new.without(both).is_empty() && !both.is_empty());
+    }
 }

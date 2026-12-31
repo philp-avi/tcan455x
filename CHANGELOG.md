@@ -18,6 +18,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   With a FIFO watermark, it could also leave frames or TX events in the FIFO for that long. Either could make a FIFO
   overflow. It now repeats the read at once.
 - `Tcan455x::take_device_interrupts` lost the `SpiErrors` if it failed or was dropped while clearing them.
+- While other nodes are sending, the next frame wakes the device as soon as it is asleep. `Tcan455x::sleep` took that for
+  a failure and returned `Error::ModeRefused`. `Controller::sleep` logged an error and returned false, and there was no
+  `Event::Woken`. Now both succeed, and the wake-up is reported as usual.
 
 ### Documentation
 
@@ -25,6 +28,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Examples for the main types, and an overview of them on the front page.
 - The methods of the `blocking` module have a summary and a link to the async version.
 - `Action::HighPriority` leaves storing the frame to the filters after it.
+- What prevents normal mode, what happens to a frame if its RX buffer still has an unread one, and when `fail_safe` has
+  no effect.
+- Which frames are repeated although `retransmit` is off.
+- What has been tested with two real devices on one bus.
 - The measurements have moved from the README to `BENCHMARKS.md`.
 
 ## [0.1.2] - 2026-12-26

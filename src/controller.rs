@@ -339,6 +339,9 @@ where
     /// [`set_bus_wanted`](Self::set_bus_wanted). That also goes for a failed attempt, after which
     /// [`service`](Self::service) configures the device again.
     ///
+    /// While other nodes are sending, the next frame wakes the device again at once. This still returns true, and the next
+    /// call of [`service`](Self::service) reports [`Event::Woken`].
+    ///
     /// If the device is not configured, this returns false without doing or logging anything.
     pub async fn sleep(&mut self) -> bool {
         if !self.configured {
@@ -357,7 +360,8 @@ where
         self.asleep
     }
 
-    /// Whether [`sleep`](Self::sleep) put the device to sleep and it has not woken up since.
+    /// Whether [`sleep`](Self::sleep) put the device to sleep and [`service`](Self::service) has not noticed a wake-up
+    /// since.
     pub fn is_asleep(&self) -> bool {
         self.asleep
     }
@@ -646,7 +650,7 @@ where
     }
 
     /// With the fail-safe on, the device goes to sleep if the silent flag stays set (DS 8.4.5). Clearing it shows
-    /// that the microcontroller is running.
+    /// that the microcontroller is running. It is not set again before there has been traffic.
     async fn keep_awake(&mut self) {
         if self.device.config().fail_safe {
             let result = self
@@ -673,8 +677,8 @@ where
             }
             Some(Mode::Normal) => return self.leave_bus().await,
             Some(Mode::Sleep) => {
-                // After a fault or a long silence, and still configured if it was in normal mode. Only a reset or a
-                // wake-up ends this. Read twice, so a single bad read cannot reset a working device.
+                // After a fault, and still configured if the bus was not silent yet. Only a reset or a wake-up ends
+                // this. Read twice, so a single bad read cannot reset a working device.
                 let result = self.device.mode().await;
                 if self.check("read the device mode", result) != Some(Mode::Sleep) {
                     return;
@@ -1139,8 +1143,34 @@ mod tests {
         fn run(&mut self, ms: u64) {
             for _ in 0..ms / 10 {
                 self.now_ms += 10;
+                self.sim.pass_time(10);
                 self.service();
             }
+        }
+
+        /// Until a regular check has just been done.
+        fn run_to_check(&mut self) {
+            let before = self.sim.traffic();
+            let deadline = self.now_ms + 1000;
+            while self.sim.traffic() == before {
+                assert!(self.now_ms < deadline, "no check");
+                self.run(10);
+            }
+        }
+
+        /// The times at which the controller accesses the device by itself, when called every millisecond.
+        fn access_times(&mut self, ms: u64) -> Vec<u64> {
+            let start = self.now_ms;
+            let mut times = vec![];
+            for _ in 0..ms {
+                self.now_ms += 1;
+                let before = self.sim.traffic();
+                self.service();
+                if self.sim.traffic() != before {
+                    times.push(self.now_ms - start);
+                }
+            }
+            times
         }
 
         fn service(&mut self) -> bool {
@@ -1233,10 +1263,10 @@ mod tests {
     fn one_bad_read_does_not_reset_the_device() {
         let mut bench = Bench::on_bus();
         bench.now_ms += 250;
-        bench.sim.set_unpowered(Some(0xFF));
+        bench.sim.set_stuck_output(Some(0xFF));
         bench.service();
         assert!(!bench.controller.is_on_bus());
-        bench.sim.set_unpowered(None);
+        bench.sim.set_stuck_output(None);
         bench.run(500);
         assert!(bench.controller.is_on_bus());
         assert_eq!(bench.sim.resets(), 1);
@@ -1252,14 +1282,120 @@ mod tests {
         assert_eq!(bench.sim.resets(), 1);
     }
 
+    /// DS 8.4.6.7.2: the CAN controller loses its configuration, and the device goes to sleep if it takes long.
+    #[test]
+    fn returns_to_the_bus_after_an_undervoltage_of_vio() {
+        for duration in [20, 200, 1000, 10_000] {
+            let mut bench = Bench::on_bus();
+            bench.sim.set_vio_low(true);
+            bench.run(duration);
+            bench.sim.set_vio_low(false);
+            if bench.sim.is_asleep() {
+                // The microcontroller cannot know that, but the reset ends it
+                assert!(duration >= 1000);
+            }
+            bench.run(RECONFIG_BACKOFF_MAX_MS + 250);
+            assert!(bench.controller.is_on_bus(), "{duration} ms");
+            assert_eq!(bench.sim.reg(regs::NBTP), CONFIG.nbtp());
+            bench.sim.receive(0x708, &[1]);
+            bench.service();
+            assert_eq!(bench.frames, [(Id::Standard(0x708), vec![1])]);
+        }
+    }
+
+    /// DS 8.4.6.6: standby for at least 300 ms, with the configuration kept.
+    #[test]
+    fn returns_to_the_bus_after_a_thermal_shutdown() {
+        let mut bench = Bench::on_bus();
+        bench.sim.set_bus_busy(true);
+        bench.controller.queue(&frame(1)).unwrap();
+        bench.sim.set_hot(true);
+        bench.sim.set_hot(false);
+        bench.run(SUPERVISE_MIN_INTERVAL_MS);
+        assert!(!bench.controller.is_on_bus());
+        let flag = DeviceInterrupts::THERMAL_SHUTDOWN;
+        assert!(bench.device_interrupts.intersects(flag));
+
+        bench.run(1500);
+        assert!(bench.controller.is_on_bus());
+        bench.sim.set_bus_busy(false);
+        assert!(bench.sim.sent().is_empty()); // It would have been late
+        assert_eq!(bench.sim.resets(), 1);
+    }
+
+    #[test]
+    fn refused_mode_is_requested_about_once_a_second() {
+        let mut bench = Bench::new(Sim::new());
+        bench.sim.set_hot(true);
+        bench.controller.set_bus_wanted(true);
+        bench.run(10);
+        assert!(!bench.controller.is_on_bus());
+        bench.sim.set_hot(false);
+        bench.run(MODE_RETRY_INTERVAL_MS - 10);
+        assert!(!bench.controller.is_on_bus());
+        bench.run(10 + SUPERVISE_INTERVAL_MS); // Including the time until the next regular check
+        assert!(bench.controller.is_on_bus());
+    }
+
+    /// The bus is not entered before the message RAM is written again.
+    #[test]
+    fn device_with_corrupted_memory_does_not_go_on_the_bus() {
+        let mut bench = Bench::new(Sim::new());
+        bench.sim.ecc_error();
+        bench.controller.set_bus_wanted(true);
+        bench.service();
+        assert_eq!(bench.mode(), Mode::Standby);
+        assert!(!bench.controller.is_configured());
+        bench.run(500);
+        assert!(bench.controller.is_on_bus());
+        assert_eq!(bench.sim.resets(), 2);
+    }
+
+    /// The device only flags an error when it reads the word (DS table 19, ECCERR). So a frame with an error in itself
+    /// has been delivered by then, but no other.
+    #[test]
+    fn frame_with_a_memory_error_is_delivered_before_the_error_is_known() {
+        let mut bench = Bench::on_bus();
+        bench.run_to_check();
+        bench.sim.receive(0x708, &[0, 0, 0, 0]);
+        let first_data_word = regs::MRAM + CONFIG.layout().rx_fifo0 + 8;
+        bench.sim.corrupt_memory(first_data_word);
+        let flag = DeviceInterrupts::RAM_ERROR_UNCORRECTED.bits();
+        assert_eq!(bench.sim.reg(regs::DEV_IR) & flag, 0);
+        bench.service();
+        assert_eq!(bench.frames, [(Id::Standard(0x708), vec![3, 0, 0, 0])]);
+        assert!(!bench.controller.is_configured());
+
+        bench.sim.receive(0x708, &[1]);
+        bench.run(500);
+        assert!(bench.controller.is_on_bus());
+        assert_eq!((bench.sim.resets(), bench.frames.len()), (2, 1));
+        bench.sim.receive(0x708, &[2]);
+        bench.service();
+        assert_eq!(bench.frames[1], (Id::Standard(0x708), vec![2]));
+    }
+
+    /// If the error is known already.
+    #[test]
+    fn frames_in_corrupted_memory_are_not_delivered() {
+        let mut bench = Bench::on_bus();
+        bench.run_to_check();
+        bench.sim.receive(0x708, &[1]);
+        bench.sim.corrupt_memory(regs::MRAM); // The first ID filter
+        bench.sim.receive(0x708, &[2]);
+        bench.run(1000);
+        assert!(bench.controller.is_on_bus());
+        assert!(bench.frames.is_empty());
+    }
+
     #[test]
     fn refused_normal_mode_is_retried() {
         let mut bench = Bench::new(Sim::new());
-        bench.sim.set_refuse_normal(true);
+        bench.sim.set_hot(true);
         bench.controller.set_bus_wanted(true);
         bench.run(3000);
         assert!(!bench.controller.is_on_bus());
-        bench.sim.set_refuse_normal(false);
+        bench.sim.set_hot(false);
         bench.run(1250);
         assert!(bench.controller.is_on_bus());
     }
@@ -1286,6 +1422,32 @@ mod tests {
         assert!(bench.controller.is_on_bus());
         bench.controller.queue(&frame(3)).unwrap();
         assert_eq!(bench.sim.sent().len(), 1);
+    }
+
+    #[test]
+    fn bus_off_is_noticed_without_its_interrupt() {
+        let mut bench = Bench::on_bus();
+        bench.sim.bus_off();
+        bench.sim.set_reg(regs::IR, 0);
+        bench.run(SUPERVISE_INTERVAL_MS);
+        assert!(!bench.controller.is_on_bus());
+        bench.run(BUS_OFF_RECOVERY_DELAY_MS - SUPERVISE_INTERVAL_MS);
+        assert!(!bench.controller.is_on_bus());
+        bench.run(SUPERVISE_INTERVAL_MS);
+        assert!(bench.controller.is_on_bus());
+        assert_eq!(bench.sim.resets(), 1);
+    }
+
+    /// Unlike after a bus-off, there is no reason to wait.
+    #[test]
+    fn stopped_controller_is_restarted_at_once() {
+        let mut bench = Bench::on_bus();
+        let control = bench.sim.reg(regs::CCCR);
+        bench.sim.set_reg(regs::CCCR, control | regs::cccr::INIT);
+        bench.run(SUPERVISE_INTERVAL_MS);
+        assert_eq!(bench.sim.reg(regs::CCCR), control);
+        assert!(bench.controller.is_on_bus());
+        assert_eq!(bench.sim.resets(), 1);
     }
 
     #[test]
@@ -1434,11 +1596,24 @@ mod tests {
     }
 
     #[test]
+    fn asking_for_the_same_again_changes_nothing() {
+        for wanted in [true, false] {
+            let mut bench = Bench::on_bus();
+            bench.controller.set_bus_wanted(wanted);
+            let before = bench.sim.traffic();
+            bench.controller.set_bus_wanted(wanted);
+            bench.service();
+            assert_eq!(bench.controller.is_on_bus(), wanted);
+            assert_eq!(bench.sim.traffic(), before);
+        }
+    }
+
+    #[test]
     fn failure_to_leave_the_bus_is_retried() {
         let mut bench = Bench::on_bus();
-        bench.sim.set_unpowered(Some(0xFF));
+        bench.sim.set_disconnected(true);
         bench.controller.set_bus_wanted(false);
-        bench.sim.set_unpowered(None);
+        bench.sim.set_disconnected(false);
         assert_eq!(bench.mode(), Mode::Normal);
         bench.run(500);
         assert_eq!(bench.mode(), Mode::Standby);
@@ -1469,6 +1644,63 @@ mod tests {
         }
     }
 
+    /// As happens while other nodes are sending.
+    #[test]
+    fn being_woken_while_falling_asleep_is_reported() {
+        for (by_bus, source) in [(true, WakeSource::Bus), (false, WakeSource::WakePin)] {
+            let mut bench = Bench::on_bus();
+            bench.sim.set_wake_at_once(by_bus);
+            assert!(bench.controller.sleep());
+            assert!(bench.controller.is_asleep() && bench.woken.is_empty());
+
+            bench.service();
+            assert!(bench.controller.is_configured() && !bench.controller.is_asleep());
+            bench.run(1000);
+            assert_eq!(bench.woken, [source]);
+            assert_eq!(bench.mode(), Mode::Standby);
+
+            bench.controller.set_bus_wanted(true);
+            bench.service();
+            assert!(bench.controller.is_on_bus());
+        }
+    }
+
+    #[test]
+    fn wake_up_is_noticed_without_its_interrupt() {
+        let mut bench = Bench::on_bus();
+        assert!(bench.controller.sleep());
+        bench.sim.wake(true);
+        let mut woken_after = None;
+        for ms in 0..1000 {
+            bench.now_ms += 1;
+            bench
+                .controller
+                .service(bench.now_ms, &mut || false, &mut |event| {
+                    assert!(matches!(event, Event::Woken(WakeSource::Bus)));
+                    woken_after = Some(ms);
+                });
+        }
+        assert!(woken_after.unwrap() < SUPERVISE_INTERVAL_MS);
+        assert!(bench.controller.is_configured());
+    }
+
+    /// DS 8.4.2: the device goes back to sleep if nothing is done after a wake-up.
+    #[test]
+    fn device_that_fell_asleep_again_can_be_woken() {
+        let mut bench = Bench::on_bus();
+        assert!(bench.controller.sleep());
+        bench.sim.wake(true);
+        bench.sim.pass_time(10 * 60_000);
+        assert!(bench.sim.is_asleep());
+        bench.run(1000);
+        assert!(bench.controller.is_asleep() && bench.woken.is_empty());
+
+        bench.sim.wake(true);
+        bench.run(10);
+        assert_eq!(bench.woken, [WakeSource::Bus]);
+        assert!(bench.controller.is_configured());
+    }
+
     #[test]
     fn application_can_end_sleep() {
         let mut bench = Bench::on_bus();
@@ -1478,13 +1710,16 @@ mod tests {
         assert!(bench.woken.is_empty());
     }
 
+    /// It answers for a while if the bus has not been silent (DS figure 17).
     #[test]
     fn recovers_if_the_device_goes_to_sleep_by_itself() {
-        for wanted in [true, false] {
+        for (wanted, silent) in [(true, false), (false, false), (true, true), (false, true)] {
             let mut bench = Bench::on_bus();
+            bench.run(if silent { 1200 } else { 0 });
             bench.controller.set_bus_wanted(wanted);
             bench.sim.fall_asleep();
-            bench.run(300);
+            assert_eq!(bench.sim.is_asleep(), silent);
+            bench.run(if silent { 500 } else { 300 }); // Lost registers are read twice
             assert!(bench.controller.is_configured());
             assert_eq!(bench.controller.is_on_bus(), wanted);
             let mode = if wanted { Mode::Normal } else { Mode::Standby };
@@ -1619,8 +1854,7 @@ mod tests {
         bench.controller.feed_watchdog();
         assert_eq!(bench.sim.watchdog_feeds(), 1);
 
-        bench.sim.watchdog_timeout();
-        bench.run(200);
+        bench.run(800);
         assert!(bench.controller.is_on_bus());
         assert!(
             bench
@@ -1642,11 +1876,117 @@ mod tests {
                 fail_safe,
                 ..CONFIG
             });
-            bench.sim.bus_silent();
-            bench.run(500);
+            bench.run(1200);
             let silent = bench.sim.reg(regs::DEV_IR) & DeviceInterrupts::CAN_SILENT.bits() != 0;
             assert_eq!(silent, !fail_safe);
         }
+    }
+
+    /// DS 8.4.5: the device goes to sleep if the silent flag persists for up to 6 minutes. Calling `service` as rarely
+    /// as allowed prevents that. As the flag is only set once per silence, a hang later in the same one goes unnoticed.
+    #[test]
+    fn fail_safe_acts_if_the_microcontroller_hangs_before_the_silence() {
+        for traffic_before_hang in [true, false] {
+            let mut bench = Bench::on_bus_with(Config {
+                fail_safe: true,
+                ..CONFIG
+            });
+            for _ in 0..10 * 60 * 10 {
+                bench.now_ms += 100;
+                bench.sim.pass_time(100);
+                bench.service();
+                assert!(bench.controller.is_on_bus());
+            }
+            assert_eq!(bench.sim.resets(), 1);
+
+            if traffic_before_hang {
+                bench.sim.receive(0x700, &[]);
+            }
+            bench.sim.pass_time(10 * 60_000);
+            assert_eq!(bench.sim.is_asleep(), traffic_before_hang);
+            bench.run(1000);
+            assert!(bench.controller.is_on_bus());
+            assert_eq!(bench.sim.resets(), 1 + usize::from(traffic_before_hang));
+        }
+    }
+
+    /// Nothing else is done if there is nothing to do, and nothing takes long.
+    #[test]
+    fn device_is_checked_four_times_a_second() {
+        for state in 0..3 {
+            let mut bench = Bench::on_bus();
+            if state == 1 {
+                bench.controller.set_bus_wanted(false);
+            } else if state == 2 {
+                assert!(bench.controller.sleep());
+            }
+            bench.run_to_check();
+            let start_us = bench.sim.now_us();
+            assert_eq!(bench.access_times(1000), [250, 500, 750, 1000]);
+            assert!(bench.sim.now_us() - start_us < 4 * 1000, "state {state}");
+        }
+    }
+
+    #[test]
+    fn attempts_to_configure_have_doubling_pauses() {
+        let sim = Sim::new();
+        sim.set_unpowered(Some(0xFF));
+        let mut bench = Bench::new(sim);
+        assert_eq!(bench.access_times(4000), [250, 750, 1750, 3750]);
+    }
+
+    #[test]
+    fn lost_configuration_is_confirmed_before_the_reset() {
+        let mut bench = Bench::on_bus();
+        bench.sim.set_reg(regs::NBTP, 0x0600_0A03); // Its value after a reset
+        for resets in [1, 2] {
+            bench.now_ms += SUPERVISE_INTERVAL_MS;
+            bench.service();
+            assert_eq!(bench.sim.resets(), resets);
+            assert_eq!(bench.controller.is_configured(), resets == 2);
+        }
+    }
+
+    #[test]
+    fn missing_answer_is_checked_soon() {
+        let mut bench = Bench::on_bus();
+        bench.run_to_check();
+        bench.sim.set_unpowered(Some(0xFF));
+        bench
+            .controller
+            .service(bench.now_ms, &mut || true, &mut |_| {});
+        assert!(bench.controller.is_on_bus());
+        bench.now_ms += SUPERVISE_MIN_INTERVAL_MS;
+        bench.service();
+        assert!(!bench.controller.is_on_bus());
+    }
+
+    #[test]
+    fn continuous_sending_is_not_taken_for_a_stuck_interrupt() {
+        let mut bench = Bench::on_bus_with(Config {
+            tx_buffers: TxBuffers {
+                dedicated: 0,
+                shared: 32,
+                data_size: DataSize::Bytes8,
+                ..CONFIG.tx_buffers
+            },
+            interrupts: CanInterrupts::TX_COMPLETE,
+            ..CONFIG
+        });
+        bench.sim.set_bus_busy(true);
+        let frames = vec![frame(0); 32];
+        assert_eq!(bench.controller.queue_all(&frames), Ok(32));
+        let sim = bench.sim.clone();
+        // Each frame is followed by the next while its interrupt is handled
+        let wait_for_interrupt = bench.controller.service(
+            bench.now_ms,
+            &mut || {
+                sim.send_frames(1);
+                sim.interrupt_asserted()
+            },
+            &mut |_| {},
+        );
+        assert!(wait_for_interrupt && bench.sim.sent().len() >= MAX_SERVICE_PASSES);
     }
 
     #[test]
@@ -1955,6 +2295,8 @@ mod tests {
                 bench.sim.set_bus_busy(false);
                 assert!(bench.controller.is_on_bus(), "fault {i}, transaction {n}");
                 let sent = bench.sim.sent().len();
+                // After leaving the bus, the frame would be late
+                assert!(i >= 3 || sent == 0, "fault {i}, transaction {n}");
                 bench.controller.queue(&frame(2)).unwrap();
                 assert_eq!(bench.sim.sent().len(), sent + 1, "fault {i}");
                 // Only a counted number of transactions, as the regular checks never end
@@ -2141,6 +2483,59 @@ mod tests {
         ] {
             assert_eq!(std::format!("{error}"), text);
         }
+    }
+
+    #[cfg(feature = "log")]
+    #[test]
+    fn nothing_is_logged_while_all_is_well() {
+        use crate::logging::capture;
+
+        capture::start();
+        let mut bench = Bench::on_bus();
+        capture::take();
+        bench.run(6000);
+        assert!(capture::take().is_empty());
+        bench.controller.set_bus_wanted(false);
+        assert_eq!(capture::take(), ["TCAN455x is off the bus"]);
+        bench.run(6000);
+        assert!(capture::take().is_empty());
+    }
+
+    #[cfg(feature = "log")]
+    #[test]
+    fn recurring_problems_are_logged_every_few_seconds() {
+        use crate::logging::capture;
+
+        capture::start();
+        let mut bench = Bench::on_bus();
+        let count = |text: &str| {
+            let logged = capture::take();
+            logged.iter().filter(|line| line.contains(text)).count()
+        };
+
+        for text in ["SPI communication error", "CAN frames lost"] {
+            for _ in 0..=2 * LOG_REPEAT_MS / 100 {
+                if text.starts_with("SPI") {
+                    bench.sim.spi_error();
+                } else {
+                    (0..=CONFIG.rx_fifo0.elements).for_each(|_| bench.sim.receive(0x708, &[]));
+                }
+                bench.service();
+                bench.run(100);
+            }
+            assert_eq!(count(text), 3, "{text}"); // The first, and after 5 and 10 seconds
+        }
+
+        // Another fault is logged at once
+        bench.sim.spi_error();
+        bench.service();
+        bench.sim.undervoltage();
+        bench.service();
+        assert_eq!(count("undervoltage on VSUP"), 1);
+
+        bench.sim.set_hot(true);
+        bench.run(6000);
+        assert_eq!(count("cannot enter normal mode yet"), 1);
     }
 
     #[cfg(feature = "log")]

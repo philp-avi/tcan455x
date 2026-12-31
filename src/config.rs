@@ -590,7 +590,8 @@ pub struct Config {
     /// How the CAN controller takes part in the bus.
     pub operation: Operation,
     /// Repeat a frame until it is sent or cancelled. Otherwise it is lost if another node sends one with a higher
-    /// priority at the same time, or if no node acknowledges it.
+    /// priority at the same time, or if no node acknowledges it. Because of an erratum of the CAN controller, a frame
+    /// that loses to another one at the first or second bit of its ID is nevertheless repeated once.
     pub retransmit: bool,
     /// Pause for two bit times after sending a frame, giving other nodes a chance.
     pub transmit_pause: bool,
@@ -648,7 +649,9 @@ pub struct Config {
     pub watchdog: Option<Watchdog>,
     /// Go back to sleep if a wake-up is not handled within about 4 minutes. After power-on this is always so.
     pub wake_timeout: bool,
-    /// Go to sleep if the bus is silent, and the driver does not run, for about 4 minutes.
+    /// Go to sleep if the bus is silent, and the driver does not run, for about 4 minutes. This has no effect if the
+    /// driver only stops when the bus is silent already. It has then cleared the device's flag for that, which is not set
+    /// again before there has been traffic. The [`watchdog`](Self::watchdog) does not depend on the bus.
     pub fail_safe: bool,
 }
 
@@ -1342,8 +1345,11 @@ mod tests {
         assert_eq!(config.tscc(), 0x000F_0002);
     }
 
-    fn assert_refused(config: Config) {
-        assert!(std::panic::catch_unwind(|| config.validated()).is_err());
+    /// `reason` is a part of the message.
+    fn assert_refused(reason: &str, config: Config) {
+        let error = std::panic::catch_unwind(|| config.validated()).expect_err(reason);
+        let message = error.downcast_ref::<&str>().unwrap();
+        assert!(message.contains(reason), "{message} instead of {reason}");
     }
 
     #[test]
@@ -1351,74 +1357,107 @@ mod tests {
         let default = Config::DEFAULT;
         let fifo = |elements| RxFifo::new(elements, DataSize::Bytes64);
         // Frames stored in a FIFO or buffer that does not exist
-        assert_refused(Config {
-            rx_fifo0: RxFifo::UNUSED,
-            ..default
-        });
-        assert_refused(Config {
-            unmatched_extended: Unmatched::StoreInFifo1,
-            ..default
-        });
+        assert_refused(
+            "RX FIFO 0, which has no elements",
+            Config {
+                rx_fifo0: RxFifo::UNUSED,
+                ..default
+            },
+        );
+        assert_refused(
+            "RX FIFO 1, which has no elements",
+            Config {
+                unmatched_extended: Unmatched::StoreInFifo1,
+                ..default
+            },
+        );
         const TO_FIFO1: &[StandardFilter] = &[StandardFilter::exact(1, Action::StoreInFifo1)];
-        assert_refused(Config {
-            standard_filters: TO_FIFO1,
-            ..default
-        });
+        assert_refused(
+            "RX FIFO 1, which has no elements",
+            Config {
+                standard_filters: TO_FIFO1,
+                ..default
+            },
+        );
         const TO_BUFFER: &[ExtendedFilter] = &[ExtendedFilter::to_buffer(1, 0)];
-        assert_refused(Config {
-            extended_filters: TO_BUFFER,
-            ..default
-        });
+        assert_refused(
+            "RX buffer that does not exist",
+            Config {
+                extended_filters: TO_BUFFER,
+                ..default
+            },
+        );
         // Too large: 29 elements of 72 bytes
-        assert_refused(Config {
-            rx_fifo0: fifo(27),
-            ..default
-        });
+        assert_refused(
+            "message RAM is too small",
+            Config {
+                rx_fifo0: fifo(27),
+                ..default
+            },
+        );
         Config {
             rx_fifo0: fifo(26),
             ..default
         }
         .validated();
-        assert_refused(Config {
-            rx_fifo0: RxFifo {
-                watermark: 6,
-                ..fifo(5)
+        assert_refused(
+            "RX FIFO watermark",
+            Config {
+                rx_fifo0: RxFifo {
+                    watermark: 6,
+                    ..fifo(5)
+                },
+                ..default
             },
-            ..default
-        });
-        assert_refused(Config {
-            tx_buffers: TxBuffers {
-                dedicated: 1,
-                shared: 32,
-                data_size: DataSize::Bytes8,
-                ..default.tx_buffers
+        );
+        assert_refused(
+            "at most 32 TX buffers",
+            Config {
+                tx_buffers: TxBuffers {
+                    dedicated: 1,
+                    shared: 32,
+                    data_size: DataSize::Bytes8,
+                    ..default.tx_buffers
+                },
+                ..default
             },
-            ..default
-        });
+        );
         // Bit timing and counters out of range
-        assert_refused(Config {
-            timing: BitTiming {
-                jump_width: 17,
-                ..default.timing
+        assert_refused(
+            "bit timing",
+            Config {
+                timing: BitTiming {
+                    jump_width: 17,
+                    ..default.timing
+                },
+                ..default
             },
-            ..default
-        });
-        assert_refused(Config {
-            timing: BitTiming::data(Clock::Mhz40, 2_000_000, 800).unwrap(),
-            ..default
-        });
-        assert_refused(Config {
-            counter_bit_times: 17,
-            ..default
-        });
+        );
+        assert_refused(
+            "bit timing",
+            Config {
+                timing: BitTiming::data(Clock::Mhz40, 2_000_000, 800).unwrap(),
+                ..default
+            },
+        );
+        assert_refused(
+            "counter bit times",
+            Config {
+                counter_bit_times: 17,
+                ..default
+            },
+        );
         // The watchdog output is not on the pin
-        assert_refused(Config {
-            watchdog: Some(Watchdog {
-                timeout: WatchdogTimeout::S3,
-                action: WatchdogAction::PulseGpo2,
-            }),
-            ..default
-        });
+        assert_refused(
+            "needs GPO2",
+            Config {
+                watchdog: Some(Watchdog {
+                    timeout: WatchdogTimeout::S3,
+                    action: WatchdogAction::PulseGpo2,
+                }),
+                ..default
+            },
+        );
     }
 
     #[test]
@@ -1499,5 +1538,545 @@ mod tests {
         assert_eq!(config.modes() >> 10 & 0b11, 0b01);
         config.pins.gpio1 = Gpio1::SpiError;
         assert_eq!(config.modes() >> 10 & 0b11, 0b00);
+    }
+
+    /// DS tables 15, 28, 29, 47, 35, 62 and 65.
+    #[test]
+    fn every_choice_has_the_code_of_the_datasheet() {
+        let mut config = Config::DEFAULT;
+        for (wake, code) in [
+            (WakePin::Disabled, 0b00),
+            (WakePin::Rising, 0b01),
+            (WakePin::Falling, 0b10),
+            (WakePin::BothEdges, 0b11),
+        ] {
+            config.pins.wake = wake;
+            assert_eq!(config.modes() >> 30, code, "{wake:?}");
+        }
+        for (gpio1, function, direction) in [
+            (Gpio1::SpiError, 0b00, 0b00),
+            (Gpio1::CanLine1, 0b01, 0b00),
+            (Gpio1::VoltageOrTemperature, 0b10, 0b00),
+            (Gpio1::WatchdogInput, 0b00, 0b10),
+        ] {
+            config.pins.gpio1 = gpio1;
+            let modes = config.modes();
+            assert_eq!(modes >> 10 & 0b11, function, "{gpio1:?}");
+            assert_eq!(modes >> 14 & 0b11, direction, "{gpio1:?}");
+        }
+        for (gpo2, code) in [
+            (Gpo2::Unused, 0b00),
+            (Gpo2::CanLine0, 0b01),
+            (Gpo2::WatchdogOutput, 0b10),
+            (Gpo2::Interrupt, 0b11),
+        ] {
+            config.pins.gpo2 = gpo2;
+            assert_eq!(config.modes() >> 22 & 0b11, code, "{gpo2:?}");
+        }
+        assert_eq!(config.modes() & 1 << 3, 0);
+        for (timeout, code) in [
+            (WatchdogTimeout::Ms60, 0b00),
+            (WatchdogTimeout::Ms600, 0b01),
+            (WatchdogTimeout::S3, 0b10),
+            (WatchdogTimeout::S6, 0b11),
+        ] {
+            for (action, action_code) in [
+                (WatchdogAction::InterruptOnly, 0b00),
+                (WatchdogAction::PulseInhibit, 0b01),
+                (WatchdogAction::PulseGpo2, 0b10),
+            ] {
+                config.watchdog = Some(Watchdog { timeout, action });
+                let modes = config.modes();
+                assert_eq!(modes >> 28 & 0b11, code, "{timeout:?}");
+                assert_eq!(modes >> 16 & 0b11, action_code, "{action:?}");
+                assert_eq!(modes >> 3 & 1, 1);
+            }
+        }
+
+        for (output, bits) in [
+            (TransmitOutput::SamplePoint, 0b01 << 5),
+            (TransmitOutput::Dominant, 0b10 << 5),
+            (TransmitOutput::Recessive, 0b11 << 5),
+        ] {
+            config.operation = Operation::TransmitOutput(output);
+            assert_eq!(config.test(), Some(bits), "{output:?}");
+        }
+
+        for (unmatched, code) in [
+            (Unmatched::StoreInFifo0, 0b00),
+            (Unmatched::StoreInFifo1, 0b01),
+            (Unmatched::Reject, 0b10),
+        ] {
+            config.unmatched_standard = unmatched;
+            config.unmatched_extended = Unmatched::StoreInFifo0;
+            assert_eq!(config.gfc(), code << 4, "{unmatched:?}");
+            config.unmatched_extended = unmatched;
+            assert_eq!(config.gfc(), code << 4 | code << 2, "{unmatched:?}");
+        }
+        config = Config::DEFAULT;
+        config.reject_remote_standard = true;
+        assert_eq!(config.gfc(), 0b10);
+        config.reject_remote_standard = false;
+        config.reject_remote_extended = true;
+        assert_eq!(config.gfc(), 0b01);
+
+        for (source, code) in [
+            (TimeoutSource::Continuous, 0b00),
+            (TimeoutSource::TxEvents, 0b01),
+            (TimeoutSource::RxFifo0, 0b10),
+            (TimeoutSource::RxFifo1, 0b11),
+        ] {
+            config.timeout = Some(Timeout { source, period: 1 });
+            assert_eq!(config.tocc(), 1 << 16 | code << 1 | 1, "{source:?}");
+        }
+
+        for (size, code, bytes) in [
+            (DataSize::Bytes8, 0b000, 8),
+            (DataSize::Bytes12, 0b001, 12),
+            (DataSize::Bytes16, 0b010, 16),
+            (DataSize::Bytes20, 0b011, 20),
+            (DataSize::Bytes24, 0b100, 24),
+            (DataSize::Bytes32, 0b101, 32),
+            (DataSize::Bytes48, 0b110, 48),
+            (DataSize::Bytes64, 0b111, 64),
+        ] {
+            let mut config = Config::DEFAULT;
+            config.rx_fifo0.data_size = size;
+            config.rx_fifo1.data_size = DataSize::Bytes8;
+            config.rx_buffers.data_size = DataSize::Bytes8;
+            assert_eq!(config.rxesc(), code);
+            config.rx_fifo1.data_size = size;
+            assert_eq!(config.rxesc(), code << 4 | code);
+            config.rx_buffers.data_size = size;
+            assert_eq!(config.rxesc(), code << 8 | code << 4 | code);
+            assert_eq!((size as u32, size.bytes()), (code, bytes)); // TXESC has only this
+            assert_eq!(size.element_bytes(), bytes as u16 + 8);
+        }
+    }
+
+    /// DS 8.6.4.4 and 8.6.4.8: every field holds one less than its value.
+    #[test]
+    fn bit_timings_are_encoded() {
+        let timing = |prescaler, before_sample, after_sample, jump_width| BitTiming {
+            prescaler,
+            before_sample,
+            after_sample,
+            jump_width,
+        };
+        let config = |nominal, data| Config {
+            timing: nominal,
+            fd: Some(Fd {
+                delay_compensation: None,
+                ..Fd::new(data)
+            }),
+            ..Config::DEFAULT
+        };
+        // The largest values
+        let largest = config(timing(512, 256, 128, 128), timing(32, 32, 16, 16)).validated();
+        assert_eq!(largest.nbtp(), 0xFFFF_FF7F);
+        assert_eq!(largest.dbtp(), 0x001F_1FFF);
+        // The reset values
+        let reset = config(timing(1, 11, 4, 4), timing(1, 11, 4, 4));
+        assert_eq!((reset.nbtp(), reset.dbtp()), (0x0600_0A03, 0x0000_0A33));
+        // A different value in each field
+        let mixed = config(timing(9, 20, 7, 3), timing(5, 6, 3, 2)).validated();
+        assert_eq!((mixed.nbtp(), mixed.dbtp()), (0x0408_1306, 0x0004_0521));
+        // Without CAN FD, the reset value
+        let classic = Config { fd: None, ..mixed };
+        assert_eq!((classic.dbtp(), classic.tdcr()), (0x0000_0A33, 0));
+
+        let mut config = Config::DEFAULT;
+        config.fd.as_mut().unwrap().delay_compensation = Some(DelayCompensation {
+            offset: 0x7F,
+            filter_window: 0x15,
+        });
+        assert_eq!(config.validated().tdcr(), 0x0000_7F15);
+        assert_eq!(config.dbtp() >> 23, 1);
+    }
+
+    /// The segments that the bit timing registers can hold.
+    #[test]
+    fn calculated_timings_stay_within_the_limits() {
+        for (rate, sample_point, expected) in [
+            (1_000_000, 300, Some((1, 11, 28))),
+            (1_000_000, 75, Some((1, 2, 37))),
+            (1_000_000, 50, None), // A single quantum before the sample point
+            (125_000, 803, Some((1, 256, 63))),
+            (125_000, 806, Some((2, 128, 31))), // 257 before it
+            (125_000, 600, Some((1, 191, 128))),
+            (125_000, 597, Some((2, 95, 64))), // 129 after it
+            (1_000_000, 950, Some((1, 37, 2))),
+        ] {
+            let timing = BitTiming::nominal(Clock::Mhz40, rate, sample_point);
+            let segments = timing.map(|t| (t.prescaler, t.before_sample, t.after_sample));
+            assert_eq!(segments, expected, "{rate} at {sample_point}");
+        }
+        // The data segments can have a single quantum
+        let timing = BitTiming::data(Clock::Mhz40, 8_000_000, 400).unwrap();
+        assert_eq!((timing.before_sample, timing.after_sample), (1, 3));
+        let timing = BitTiming::data(Clock::Mhz40, 8_000_000, 800).unwrap();
+        assert_eq!((timing.before_sample, timing.after_sample), (3, 1));
+    }
+
+    /// The second sample point is where the first one is in the bit, which is in clock periods (DS 8.6.4.16).
+    #[test]
+    fn delay_compensation_follows_the_sample_point() {
+        let offset = |clock, rate| {
+            let timing = BitTiming::data(clock, rate, 800).unwrap();
+            Fd::new(timing).delay_compensation.map(|c| c.offset)
+        };
+        assert_eq!(offset(Clock::Mhz40, 2_000_000), Some(16)); // 80% of 20 clock periods
+        assert_eq!(offset(Clock::Mhz40, 1_000_000), Some(32));
+        assert_eq!(offset(Clock::Mhz20, 1_000_000), Some(16));
+        assert_eq!(offset(Clock::Mhz40, 500_000), Some(64)); // The prescaler is 2
+        assert_eq!(offset(Clock::Mhz40, 250_000), None); // 4
+    }
+
+    #[test]
+    fn largest_and_smallest_values_are_accepted() {
+        const STANDARD: &[StandardFilter] = &[StandardFilter::exact(1, Action::StoreInFifo0); 128];
+        const EXTENDED: &[ExtendedFilter] = &[ExtendedFilter::exact(1, Action::StoreInFifo0); 64];
+        let default = Config::DEFAULT;
+        let small = |elements| RxFifo::new(elements, DataSize::Bytes8);
+        let one_tx_buffer = TxBuffers {
+            dedicated: 1,
+            shared: 0,
+            ..default.tx_buffers
+        };
+        // 128 * 4 + 64 * 8 + 14 * 72 + 16: exactly the 2 KB
+        let config = Config {
+            standard_filters: STANDARD,
+            extended_filters: EXTENDED,
+            rx_fifo0: RxFifo::new(13, DataSize::Bytes64),
+            rx_fifo1: small(1),
+            tx_buffers: one_tx_buffer,
+            ..default
+        }
+        .validated();
+        assert_eq!(config.layout().end, 2048);
+        assert_eq!(
+            (config.sidfc(), config.xidfc()),
+            (128 << 16, 64 << 16 | 512)
+        );
+
+        let config = Config {
+            rx_fifo0: RxFifo {
+                watermark: 64,
+                ..small(64)
+            },
+            rx_fifo1: small(0),
+            rx_buffers: RxBuffers {
+                count: 0,
+                data_size: DataSize::Bytes8,
+            },
+            tx_events: TxEvents {
+                elements: 32,
+                watermark: 32,
+            },
+            tx_buffers: TxBuffers {
+                dedicated: 16,
+                shared: 16,
+                order: TxOrder::Fifo,
+                data_size: DataSize::Bytes8,
+            },
+            counter_bit_times: 16,
+            timestamps: Timestamps::Clock { prescaler: 255 },
+            ..default
+        }
+        .validated();
+        assert_eq!(config.rxf0c(), 0x4040_0000);
+        assert_eq!(config.txefc(), 0x2020_0400);
+        assert_eq!(config.txbc(), 0x1010_0500);
+        assert_eq!(config.tx_buffers.mask(), u32::MAX);
+        assert_eq!(config.tx_buffers.shared_mask(), 0xFFFF_0000);
+
+        Config {
+            rx_fifo1: RxFifo {
+                watermark: 64,
+                ..small(64)
+            },
+            ..default
+        }
+        .validated();
+        Config {
+            rx_buffers: RxBuffers {
+                count: 64,
+                data_size: DataSize::Bytes8,
+            },
+            ..default
+        }
+        .validated();
+    }
+
+    #[test]
+    fn values_beyond_the_limits_are_refused() {
+        const STANDARD: &[StandardFilter] = &[StandardFilter::exact(1, Action::Reject); 129];
+        const EXTENDED: &[ExtendedFilter] = &[ExtendedFilter::exact(1, Action::Reject); 65];
+        let default = Config::DEFAULT;
+        let small = |elements| RxFifo::new(elements, DataSize::Bytes8);
+        let events = |elements, watermark| TxEvents {
+            elements,
+            watermark,
+        };
+        for (reason, config) in [
+            (
+                "128 standard filters",
+                Config {
+                    standard_filters: STANDARD,
+                    ..default
+                },
+            ),
+            (
+                "64 extended filters",
+                Config {
+                    extended_filters: EXTENDED,
+                    ..default
+                },
+            ),
+            (
+                "64 elements",
+                Config {
+                    rx_fifo0: small(65),
+                    ..default
+                },
+            ),
+            (
+                "64 elements",
+                Config {
+                    rx_fifo1: small(65),
+                    ..default
+                },
+            ),
+            (
+                "64 elements",
+                Config {
+                    rx_buffers: RxBuffers {
+                        count: 65,
+                        data_size: DataSize::Bytes8,
+                    },
+                    ..default
+                },
+            ),
+            (
+                "RX FIFO watermark",
+                Config {
+                    rx_fifo1: RxFifo {
+                        watermark: 2,
+                        ..small(1)
+                    },
+                    ..default
+                },
+            ),
+            (
+                "32 TX events",
+                Config {
+                    tx_events: events(33, 0),
+                    ..default
+                },
+            ),
+            (
+                "TX event watermark",
+                Config {
+                    tx_events: events(2, 3),
+                    ..default
+                },
+            ),
+            (
+                "extended ID mask",
+                Config {
+                    extended_id_mask: 0x2000_0000,
+                    ..default
+                },
+            ),
+            (
+                "timestamp prescaler",
+                Config {
+                    timestamps: Timestamps::Clock { prescaler: 0 },
+                    ..default
+                },
+            ),
+            (
+                "counter bit times",
+                Config {
+                    counter_bit_times: 0,
+                    ..default
+                },
+            ),
+            (
+                "RX FIFO 0, which has no elements",
+                Config {
+                    rx_fifo0: small(0),
+                    unmatched_standard: Unmatched::Reject,
+                    ..default
+                },
+            ),
+            (
+                "RX FIFO 1, which has no elements",
+                Config {
+                    unmatched_standard: Unmatched::StoreInFifo1,
+                    ..default
+                },
+            ),
+        ] {
+            assert_refused(reason, config);
+        }
+
+        for compensation in [(128, 0), (0, 128)] {
+            let mut config = default;
+            config.fd.as_mut().unwrap().delay_compensation = Some(DelayCompensation {
+                offset: compensation.0,
+                filter_window: compensation.1,
+            });
+            assert_refused("delay compensation", config);
+        }
+        for prescaler in 1..=4 {
+            let mut config = default;
+            let fd = config.fd.as_mut().unwrap();
+            fd.timing.prescaler = prescaler;
+            assert!(fd.delay_compensation.is_some());
+            if prescaler <= 2 {
+                config.validated();
+            } else {
+                assert_refused("data prescaler of 1 or 2", config);
+            }
+        }
+    }
+
+    /// The table in the documentation of [`BitTiming`].
+    #[test]
+    fn limits_of_the_bit_timings_are_checked() {
+        let timing = |values: [u16; 4]| BitTiming {
+            prescaler: values[0],
+            before_sample: values[1],
+            after_sample: values[2],
+            jump_width: values[3],
+        };
+        let nominal = |values| Config {
+            timing: timing(values),
+            ..Config::DEFAULT
+        };
+        let data = |values| Config {
+            fd: Some(Fd {
+                delay_compensation: None,
+                ..Fd::new(timing(values))
+            }),
+            ..Config::DEFAULT
+        };
+        for values in [[512, 256, 128, 128], [512, 2, 2, 1], [1, 256, 128, 1]] {
+            nominal(values).validated();
+        }
+        for values in [
+            [513, 100, 20, 20],
+            [0, 100, 20, 20],
+            [1, 257, 20, 20],
+            [100, 1, 20, 20],
+            [1, 100, 129, 20],
+            [100, 100, 1, 1],
+            [1, 100, 20, 21],
+            [1, 100, 20, 0],
+            [1, 20, 18, 1], // 1.03 Mbps
+        ] {
+            assert_refused("bit timing", nominal(values));
+        }
+        for values in [[32, 32, 16, 16], [32, 1, 1, 1], [1, 3, 1, 1]] {
+            data(values).validated();
+        }
+        for values in [
+            [33, 20, 8, 8],
+            [0, 20, 8, 8],
+            [1, 33, 8, 8],
+            [10, 0, 8, 8],
+            [1, 20, 17, 8],
+            [10, 20, 0, 0],
+            [1, 20, 8, 9],
+            [1, 20, 8, 0],
+        ] {
+            assert_refused("data bit timing", data(values));
+        }
+    }
+
+    /// With each number of shared buffers, after a dedicated one.
+    #[test]
+    fn buffers_that_interrupt_for_a_refill_are_chosen() {
+        let mask = |order, shared| {
+            let buffers = TxBuffers {
+                dedicated: 1,
+                shared,
+                order,
+                data_size: DataSize::Bytes8,
+            };
+            buffers.refill_mask()
+        };
+        for (shared, expected) in [
+            (0, 0b0),
+            (1, 0b10),
+            (2, 0b110),
+            (3, 0b1010),
+            (4, 0b10100),
+            (5, 0b10_0100),
+        ] {
+            assert_eq!(mask(TxOrder::Fifo, shared), expected, "{shared}");
+        }
+        assert_eq!(mask(TxOrder::Priority, 4), 0b11110);
+    }
+
+    #[test]
+    fn interrupts_of_unused_memory_are_off() {
+        use CanInterrupts as I;
+        let config = Config {
+            rx_fifo0: RxFifo::UNUSED,
+            rx_fifo1: RxFifo::new(2, DataSize::Bytes8),
+            unmatched_standard: Unmatched::StoreInFifo1,
+            unmatched_extended: Unmatched::StoreInFifo1,
+            ..Config::DEFAULT
+        }
+        .validated();
+        assert_eq!(
+            config.enabled_interrupts(),
+            I::BUS_OFF
+                | I::RAM_ERROR_UNCORRECTED
+                | I::RAM_ACCESS_FAILURE
+                | I::RX_FIFO1_NEW
+                | I::RX_FIFO1_FULL
+                | I::RX_FIFO1_LOST
+        );
+
+        // A listener cannot answer errors, so it reports them
+        let config = Config {
+            operation: Operation::ListenOnly,
+            ..Config::DEFAULT
+        };
+        let errors = I::PROTOCOL_ERROR_ARBITRATION | I::PROTOCOL_ERROR_DATA;
+        assert_eq!(config.enabled_interrupts().intersection(errors), errors);
+        assert!(!Config::DEFAULT.enabled_interrupts().intersects(errors));
+    }
+
+    #[test]
+    fn allowed_frames_depend_on_the_configuration() {
+        use crate::Id;
+        const ID: Id = Id::Standard(1);
+        let config = Config {
+            tx_buffers: TxBuffers {
+                data_size: DataSize::Bytes12,
+                ..Config::DEFAULT.tx_buffers
+            },
+            ..Config::DEFAULT
+        };
+        let classic = TxFrame::classic(ID, &[0; 8]).unwrap();
+        let fd = |bytes, brs| TxFrame::fd(ID, &[0; 64][..bytes], brs).unwrap();
+        assert!(config.allows(&classic) && config.allows(&fd(12, true)));
+        assert!(!config.allows(&fd(13, true)));
+        assert!(!config.allows(&classic.clone().with_event(0)));
+
+        let without_fd = Config { fd: None, ..config };
+        assert!(without_fd.allows(&classic) && !without_fd.allows(&fd(1, false)));
+        let with_events = Config {
+            tx_events: TxEvents {
+                elements: 1,
+                watermark: 0,
+            },
+            ..config
+        };
+        assert!(with_events.allows(&classic.with_event(0)));
     }
 }

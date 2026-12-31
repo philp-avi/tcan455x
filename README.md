@@ -24,12 +24,12 @@ The TCAN4551-Q1 should work, as it has the same CAN controller and SPI protocol.
 `Config::watchdog` at `None` and do not use `Gpio1::WatchdogInput`, or configuring fails with `Error::Verify`. If you use
 one, please report how it went.
 
-These have only been tested with the simulated device so far, not with a real one:
+Two TCAN4550 have been tested on one bus, with classic CAN and CAN FD at up to 8 Mbps, bus-off, waking up from traffic,
+and resets while the other one sends. These have not been tested with a real device:
 
-- CAN FD frames to and from another node. The real device has received its own, in loopback.
-- Bit rate switching through the transceiver. The bit rates in the measurements are those of the internal loopback.
-- Recovery from bus-off, and waking up from traffic on the bus.
-- The watchdog action that pulses INH.
+- Traffic with CAN controllers of other manufacturers, or with more than two nodes.
+- Undervoltage and thermal shutdown, only with the simulated device.
+- The watchdog action that pulses INH, only with the simulated device.
 
 Where the documentation says TCAN4550, it is about that device: its documents, or what was measured on it.
 
@@ -372,7 +372,8 @@ assert_eq!(CONFIG.timing.bit_rate(CLOCK), 250_000);
 | Operation, such as listen-only and loopback | DS 8.6.4.5 and 8.6.4.7 |
 
 By default the device repeats a frame until another node acknowledges it. Without `retransmit` it is sent once, and lost
-if that fails or if another node sends one with a higher priority at the same time.
+if that fails or if another node sends one with a higher priority at the same time. Because of an erratum of the CAN
+controller, a frame that loses to another one at the first or second bit of its ID is nevertheless repeated once.
 
 If `fd` is `None`, CAN FD frames from other nodes count as errors. Leave it set on a bus that carries them, even if the
 application only uses classic frames.
@@ -488,8 +489,11 @@ In sleep mode the device loses its configuration and does not answer on SPI (DS 
 the WAKE pin wakes it. `service` notices this, configures the device again and reports `Event::Woken`. The device
 then stays in standby until the application wants to be on the bus.
 
-A device that has been in normal mode since its last reset keeps its registers and SPI on in sleep mode, unlike what the
-datasheet describes. This was found by testing revision 2.1. `sleep` therefore resets and configures the device first.
+After normal mode, the registers and SPI stay on in sleep mode until the bus has been silent for about a second (DS
+figure 17). `sleep` therefore resets and configures the device first, so that it sleeps at once.
+
+While other nodes are sending, the next frame wakes the device again at once. `sleep` still returns true, and the next
+call of `service` reports `Event::Woken`. For a longer sleep, the other nodes have to stop sending first.
 
 ```rust
 use core::convert::Infallible;
@@ -561,17 +565,22 @@ const CONFIG: Config = Config {
   1, and 2 for the output pin. The driver follows these.
 - **Extended filter type 3:** UG describes it like the standard one, as disabled. In TI's driver it is a range that
   ignores the global mask, which is what `ExtendedFilter::range_unmasked` uses. Filters are disabled by their action.
-- **Delay compensation:** it is only used with a data prescaler of 1 or 2. That rule comes from Bosch, whose CAN
-  controller is inside the TCAN4550, and is not in TI's documents.
+- **Unread RX buffers:** according to UG 4.2.6, a new frame overwrites an unread one. According to Bosch, whose CAN
+  controller is inside the TCAN4550, the unread one stays and the new one goes on to the next filters. Revision 2.1 does
+  the latter. Without another filter for it, the new one is stored or rejected like any frame that matches none.
+- **Delay compensation:** it is only used with a data prescaler of 1 or 2. That rule also comes from Bosch, and is not in
+  TI's documents.
 
 ## Tests
 
 The tests run on the PC against a simulated device. The snippets above are compiled as part of them. Run them with
 `cargo test`.
 
-The simulated device is written from the same documents as the driver, so it cannot show where the real one behaves
-differently. For that, [`esp32s3/`](https://github.com/philp-avi/tcan455x/tree/main/esp32s3) in the repository tests the
-driver with the real device on an ESP32-S3.
+The simulated device follows the documents above, and what was measured where the real one differs from them. A test
+fails if the driver does something that they do not allow, such as writing a locked register. Where they say nothing, it
+cannot show how the real device behaves. For that,
+[`esp32s3/`](https://github.com/philp-avi/tcan455x/tree/main/esp32s3) in the repository tests the driver with the real
+device on an ESP32-S3, and with two of them on one bus.
 
 ## Minimum supported Rust version
 
