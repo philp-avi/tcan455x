@@ -3,7 +3,7 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.4] - 2026-12-31
 
 - Documentation: the driver has been tested in a vehicle, through the OBD-II port with classic CAN, and there is a
   schematic of the test board. The code has not changed.
@@ -59,6 +59,7 @@ The first version, for the TCAN455x. Tested with the TCAN4550 only.
 - The traits of `embedded-can`.
 - Logging with `log` or `defmt`.
 
+[0.1.4]: https://github.com/philp-avi/tcan455x/releases/tag/v0.1.4
 [0.1.3]: https://github.com/philp-avi/tcan455x/releases/tag/v0.1.3
 [0.1.2]: https://github.com/philp-avi/tcan455x/releases/tag/v0.1.2
 [0.1.1]: https://github.com/philp-avi/tcan455x/releases/tag/v0.1.1
