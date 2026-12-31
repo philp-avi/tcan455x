@@ -23,9 +23,17 @@ how long the device answers in sleep mode. Some of these tests fail if another n
 ## Two boards
 
 `can_pair` needs two boards with CANH, CANL and GND connected, 120 ohm at both ends of the bus, and **nothing else on
-it**: some of its tests hold the bus dominant or use the wrong bit rate. The boards find each other in any order, start
-each test together, and exchange the results. Then they change roles and repeat all tests. That takes a little over a
-minute. Flash both, as a board only waits for the other one after a reset.
+it**: some of its tests hold the bus dominant or use the wrong bit rate. Run it on both, each in its own terminal, with
+the ports that `espflash list-ports` shows:
+
+```text
+cargo run --release --bin can_pair -- --port COM3
+cargo run --release --bin can_pair -- --port COM4
+```
+
+The order does not matter: each board waits for the other one. They start each test together, and exchange the results.
+Then they change roles and repeat all tests. That takes about a minute. To run it again, restart both boards with Ctrl+R.
+If one of them is restarted during the tests, the other one starts again by itself.
 
 It tests:
 

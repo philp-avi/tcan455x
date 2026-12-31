@@ -1,7 +1,8 @@
 //! Tests the TCAN455x driver with real traffic between two boards. Connect their CANH, CANL and GND, with 120 ohm at both
 //! ends and **nothing else on the bus**: some tests hold it dominant or use the wrong bit rate. Run this program on both.
-//! They find each other, start every test together and exchange the results. Then they change roles and repeat it all.
-//! Each ends with a line that starts with `test result`.
+//! They find each other, whichever starts first, start every test together and exchange the results. Then they change
+//! roles and repeat it all. Each ends with a line that starts with `test result`. If one of them is restarted meanwhile,
+//! both start again.
 //!
 //! `CAN_PAIR_SECONDS=86400` when building sets how long the last test sends as fast as it can. The default is 5 seconds.
 
@@ -21,7 +22,7 @@ use embassy_futures::{
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_time::{Delay, Duration, Instant, Timer};
 use esp_backtrace as _;
-use esp_hal::efuse::base_mac_address;
+use esp_hal::{efuse::base_mac_address, rng::Rng};
 use log::{error, info};
 use tcan455x::{
     CanInterrupts, Config, Error, Event, Id, Mode, Queues, RxFrame, RxSource, SendError, TxFrame,
@@ -56,6 +57,9 @@ const SECONDS: u64 = match option_env!("CAN_PAIR_SECONDS") {
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longer than a test takes, as the other board may still be in one that failed on this board.
 const MEETING_TIMEOUT: Duration = Duration::from_secs(20);
+
+const HELLO_INTERVAL: Duration = Duration::from_millis(20);
+const REMINDER_INTERVAL: Duration = Duration::from_secs(10);
 
 /// After going on the bus, until the other board certainly is as well.
 const SETTLING_MS: u64 = 20;
@@ -143,27 +147,65 @@ const HELLO: u32 = 0x1000_0000;
 const START: u32 = 0x1100_0000;
 const READY: u32 = 0x1200_0000;
 
-/// Wait for the other board. The one with the lower MAC address leads first.
-async fn find_partner(board: &mut Board) -> TestResult<Role> {
+/// The ID of a HELLO, the number of the board that sent it, and the number that this board has received, or 0.
+fn decode_hello(frame: &RxFrame) -> Option<(u32, u32, u32)> {
+    let Id::Extended(id @ HELLO..START) = frame.id else {
+        return None;
+    };
+    let (number, received) = frame.data().split_first_chunk()?;
+    let received = received.first_chunk()?;
+    Some((
+        id,
+        u32::from_be_bytes(*number),
+        u32::from_be_bytes(*received),
+    ))
+}
+
+/// Wait for the other board, which may start earlier or later. The one with the lower MAC address leads first.
+///
+/// An acknowledgement does not show that the other board is there. If it was restarted, its CAN controller is still on
+/// the bus until the program resets it, and what it receives is lost. So each board has a number that is new after every
+/// start, and waits until the other one has returned it.
+async fn find_partner(board: &mut Board) -> TestResult<Link> {
     let [.., a, b, c] = *base_mac_address().as_bytes() else {
         return Err(Failed);
     };
-    let own = HELLO | u32::from_be_bytes([0, a, b, c]);
+    let own_id = HELLO | u32::from_be_bytes([0, a, b, c]);
+    let own_number = Rng::new().random() | 1; // Not 0
     let mut device = on_bus(&mut board.spi, &mut board.reset, LINK).await?;
-    // Repeated until the other board acknowledges it, so it is then there
-    let hello = TxFrame::classic(Id::Extended(own), &[]).unwrap();
-    device.transmit(0, &hello).await?;
-    let mut other = None;
+    let (mut other_id, mut other_number, mut returned) = (0, 0, 0);
+    let mut last_returned = 0; // By this board, in its last HELLO
+    let mut next_hello = Instant::now();
+    let mut next_reminder = Instant::now() + REMINDER_INTERVAL;
     loop {
         if let Some(frame) = device.receive(RxSource::Fifo0).await?
-            && let Id::Extended(id @ HELLO..START) = frame.id
+            && let Some(hello) = decode_hello(&frame)
         {
-            other = Some(id);
+            (other_id, other_number, returned) = hello;
         }
-        if let Some(other) = other
-            && device.tx_status(0).await? == TxStatus::Sent
-        {
-            return Ok(if own < other { Leader } else { Follower });
+        if device.tx_status(0).await? != TxStatus::Pending {
+            // Both know each other's number
+            if returned == own_number && last_returned == other_number {
+                return Ok(Link {
+                    role: if own_id < other_id { Leader } else { Follower },
+                    other_number,
+                    has_restarted: false,
+                    test: 0,
+                    step: 0,
+                    has_passed: true,
+                });
+            }
+            if Instant::now() >= next_hello {
+                let data = (u64::from(own_number) << 32 | u64::from(other_number)).to_be_bytes();
+                let hello = TxFrame::classic(Id::Extended(own_id), &data).unwrap();
+                device.transmit(0, &hello).await?;
+                last_returned = other_number;
+                next_hello = Instant::now() + HELLO_INTERVAL;
+            }
+        }
+        if Instant::now() >= next_reminder {
+            info!("still waiting, start or restart the other board as well");
+            next_reminder += REMINDER_INTERVAL;
         }
         Timer::after_millis(1).await;
     }
@@ -171,6 +213,10 @@ async fn find_partner(board: &mut Board) -> TestResult<Role> {
 
 struct Link {
     role: Role,
+    /// What the other board sent in its HELLO.
+    other_number: u32,
+    /// The other board was restarted, and is looking for this one.
+    has_restarted: bool,
     /// Rises with each test.
     test: u32,
     /// The meeting within the test.
@@ -203,6 +249,10 @@ impl Link {
                 if let Some(received) = device.receive(RxSource::Fifo0).await?
                     && let Id::Extended(id) = received.id
                 {
+                    if decode_hello(&received).is_some_and(|hello| hello.1 != self.other_number) {
+                        self.has_restarted = true;
+                        return Err(Failed);
+                    }
                     let has_passed = received.data().first() == Some(&1);
                     match self.role {
                         Leader if id == READY | number => return Ok(has_passed),
@@ -1447,7 +1497,7 @@ struct Tests {
 impl Tests {
     /// Meet the other board for the next test. Returns whether it is there.
     async fn next(&mut self, board: &mut Board, name: &'static str) -> bool {
-        if self.is_alone {
+        if self.is_alone || self.link.has_restarted {
             return false;
         }
         self.link.test += 1;
@@ -1458,7 +1508,9 @@ impl Tests {
                 error!("{} failed on the other board", self.previous);
                 self.failed_there.push(self.previous);
             }
+            Err(Failed) if self.link.has_restarted => return false,
             Err(Failed) => {
+                error!("the other board does not answer, restart both");
                 self.summary.failed.push("meeting the other board");
                 self.is_alone = true;
             }
@@ -1471,8 +1523,8 @@ impl Tests {
 macro_rules! run {
     ($tests:ident, $board:ident: $($test:ident,)*) => {
         $(
-            if $tests.next(&mut $board, stringify!($test)).await {
-                let test = Box::pin($test(&mut $board, &mut $tests.link));
+            if $tests.next($board, stringify!($test)).await {
+                let test = Box::pin($test($board, &mut $tests.link));
                 $tests.link.has_passed = $tests.summary.run(stringify!($test), test).await;
             }
         )*
@@ -1485,21 +1537,25 @@ async fn main(_spawner: Spawner) {
     esp_alloc::heap_allocator!(size: 96 * 1024);
 
     Timer::after_secs(2).await; // Time to connect the monitor
+    while !run_all(&mut board).await {
+        info!("the other board was restarted, so this one starts again as well");
+    }
+    core::future::pending::<()>().await;
+}
+
+/// Returns false if the other board was restarted meanwhile.
+async fn run_all(board: &mut Board) -> bool {
     info!("waiting for the other board");
-    let role = loop {
-        if let Ok(role) = find_partner(&mut board).await {
-            break role;
+    let link = loop {
+        if let Ok(link) = find_partner(board).await {
+            break link;
         }
         Timer::after_secs(1).await;
     };
+    let role = link.role;
     let mut tests = Tests {
         summary: Summary::new(TEST_TIMEOUT),
-        link: Link {
-            role,
-            test: 0,
-            step: 0,
-            has_passed: true,
-        },
+        link,
         previous: "",
         failed_there: Vec::new(),
         is_alone: false,
@@ -1531,7 +1587,10 @@ async fn main(_spawner: Spawner) {
     }
     tests.summary.timeout = Duration::from_secs(SECONDS + 15);
     run!(tests, board: traffic_both_ways,);
-    tests.next(&mut board, "").await; // For the last result
+    tests.next(board, "").await; // For the last result
+    if tests.link.has_restarted {
+        return false;
+    }
 
     // Leave the device off the bus
     let _ = device(&mut board.spi, &mut board.reset, LINK)
@@ -1541,5 +1600,5 @@ async fn main(_spawner: Spawner) {
         error!("failed on the other board: {name}");
     }
     tests.summary.finish();
-    core::future::pending::<()>().await;
+    true
 }
