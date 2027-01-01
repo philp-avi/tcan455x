@@ -10,7 +10,7 @@ repository   = "https://github.com/philp-avi/tcan455x"
 rust-version = "1.88"
 version      = "0.1.4"
 autoexamples = false
-exclude      = ["/.gitattributes", "/.github", "/esp32s3"]
+exclude      = ["/.gitattributes", "/.github", "/.vscode", "/esp32s3"]
 
 [package.metadata.docs.rs]
 all-features = true

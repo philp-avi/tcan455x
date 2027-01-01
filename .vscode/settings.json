@@ -1,0 +1,4 @@
+{
+    // esp32s3/ is a workspace of its own, which also builds examples/esp32s3.rs
+    "rust-analyzer.linkedProjects": ["Cargo.toml", "esp32s3/Cargo.toml"]
+}
